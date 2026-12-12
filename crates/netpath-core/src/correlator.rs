@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::decoder::DissectedFrame;
 use crate::model::{
-    Confidence, DnsEvent, FlowRecord, HttpRequest, PacketRecord, PrivacyMode, ProcessRecord,
-    SocketSnapshot, TlsSession,
+    Confidence, Direction, DnsEvent, FlowRecord, HttpRequest, PacketRecord, PrivacyMode,
+    ProcessRecord, SocketSnapshot, TlsSession,
 };
 use crate::privacy::sanitize_http_path;
 
@@ -20,6 +20,10 @@ const DNS_CACHE_TTL_NS: i64 = 5 * 60 * 1_000_000_000;
 const DNS_CACHE_MAX_ENTRIES: usize = 4096;
 /// Maximum in-flight pending DNS queries tracked for query->response latency.
 const PENDING_DNS_MAX_ENTRIES: usize = 4096;
+/// Maximum active/recent flow entries retained in RAM before idle/closed/LRU eviction.
+const FLOW_CACHE_MAX_ENTRIES: usize = 16_384;
+/// Idle timeout (10 minutes in nanoseconds) for flow eviction when flow cache is near capacity.
+const FLOW_IDLE_TTL_NS: i64 = 10 * 60 * 1_000_000_000;
 /// Maximum retention window (5 minutes in nanoseconds) for Sysmon NetworkConnect cache.
 const SYSMON_CACHE_TTL_NS: i64 = 5 * 60 * 1_000_000_000;
 /// Maximum cached Sysmon NetworkConnect events.
@@ -169,6 +173,8 @@ struct FlowState {
     resp_highest_next_seq: Option<u32>,
     fin_from_init: bool,
     fin_from_resp: bool,
+    is_terminal: bool,
+    last_activity_seq: u64,
     tls_client_hello_ts_ns: Option<i64>,
     pending_http: VecDeque<PendingHttpReq>,
 }
@@ -179,6 +185,8 @@ pub struct FlowCorrelator {
     session_id: String,
     privacy_mode: PrivacyMode,
     flows: HashMap<FlowKey, FlowState>,
+    flow_order: VecDeque<(FlowKey, u64)>,
+    closed_flow_count: usize,
     processes_by_pid: HashMap<u32, ProcessRecord>,
     exact_sockets: HashMap<SocketFiveTupleKey, SocketEntry>,
     listener_sockets: HashMap<ListenerKey, SocketEntry>,
@@ -200,6 +208,8 @@ impl FlowCorrelator {
             session_id,
             privacy_mode,
             flows: HashMap::new(),
+            flow_order: VecDeque::new(),
+            closed_flow_count: 0,
             processes_by_pid: HashMap::new(),
             exact_sockets: HashMap::new(),
             listener_sockets: HashMap::new(),
@@ -326,6 +336,7 @@ impl FlowCorrelator {
     ) -> CorrelatedOutput {
         let mut flow_record: Option<FlowRecord> = None;
         let mut flow_key_opt: Option<FlowKey> = None;
+        let mut is_tcp_retransmit = false;
 
         if let (Some(src_ip), Some(dst_ip)) = (&frame.src_ip, &frame.dst_ip) {
             if frame.l4_protocol != "ARP" {
@@ -353,6 +364,7 @@ impl FlowCorrelator {
 
                 let attr = self.resolve_attribution(
                     &frame.l4_protocol,
+                    frame.direction,
                     &norm_src,
                     src_port,
                     &norm_dst,
@@ -360,8 +372,27 @@ impl FlowCorrelator {
                     timestamp_ns,
                 );
 
+                let is_fresh_syn = frame.l4_protocol == "TCP"
+                    && frame
+                        .tcp_flags
+                        .is_some_and(|flags| (flags & TCP_SYN) != 0 && (flags & TCP_ACK) == 0);
+                let should_reset_reused_flow = is_fresh_syn
+                    && self
+                        .flows
+                        .get(&key)
+                        .is_some_and(|existing| existing.is_terminal);
+
+                if should_reset_reused_flow {
+                    if let Some(removed) = self.flows.remove(&key) {
+                        if removed.is_terminal {
+                            self.closed_flow_count = self.closed_flow_count.saturating_sub(1);
+                        }
+                    }
+                }
+
                 let is_new = !self.flows.contains_key(&key);
                 if is_new {
+                    self.evict_flows_if_needed(timestamp_ns);
                     let mut record = FlowRecord::new_unattributed(
                         &self.session_id,
                         interface_name,
@@ -387,6 +418,8 @@ impl FlowCorrelator {
                             resp_highest_next_seq: None,
                             fin_from_init: false,
                             fin_from_resp: false,
+                            is_terminal: false,
+                            last_activity_seq: 0,
                             tls_client_hello_ts_ns: None,
                             pending_http: VecDeque::new(),
                         },
@@ -441,7 +474,10 @@ impl FlowCorrelator {
                     }
                 }
 
+                let activity_seq = self.alloc_cache_seq();
+                let mut became_terminal = false;
                 if let Some(state) = self.flows.get_mut(&key) {
+                    state.last_activity_seq = activity_seq;
                     state.record.start_ns = state.record.start_ns.min(timestamp_ns);
                     state.record.end_ns = state.record.end_ns.max(timestamp_ns);
                     state.record.packet_count += 1;
@@ -455,13 +491,18 @@ impl FlowCorrelator {
                     }
 
                     if frame.l4_protocol == "TCP" {
-                        update_tcp_state_and_metrics(
+                        let was_terminal = state.is_terminal;
+                        is_tcp_retransmit = update_tcp_state_and_metrics(
                             state,
                             frame,
                             orig_len,
                             timestamp_ns,
                             is_from_init,
                         );
+                        let now_terminal =
+                            matches!(state.record.tcp_state.as_deref(), Some("CLOSED" | "RESET"));
+                        state.is_terminal = now_terminal;
+                        became_terminal = !was_terminal && now_terminal;
                     }
 
                     if let Some(tls) = &frame.tls {
@@ -471,6 +512,13 @@ impl FlowCorrelator {
                     }
 
                     flow_record = Some(state.record.clone());
+                }
+                if became_terminal {
+                    self.closed_flow_count += 1;
+                }
+                self.flow_order.push_back((key, activity_seq));
+                if self.flow_order.len() > FLOW_CACHE_MAX_ENTRIES * 2 {
+                    self.compact_flow_order();
                 }
             }
         }
@@ -486,8 +534,11 @@ impl FlowCorrelator {
         let (tls_session, http_request) = if let Some(key) = &flow_key_opt {
             if let Some(state) = self.flows.get_mut(key) {
                 let tls_sess = build_tls_session(state, frame, timestamp_ns, source);
-                let http_req =
-                    build_http_request(state, frame, timestamp_ns, source, self.privacy_mode);
+                let http_req = if is_tcp_retransmit {
+                    None
+                } else {
+                    build_http_request(state, frame, timestamp_ns, source, self.privacy_mode)
+                };
                 (tls_sess, http_req)
             } else {
                 (None, None)
@@ -539,9 +590,11 @@ impl FlowCorrelator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_attribution(
         &self,
         protocol: &str,
+        direction: Direction,
         src_ip: &str,
         src_port: u16,
         dst_ip: &str,
@@ -613,29 +666,73 @@ impl FlowCorrelator {
             }
         }
 
-        // 3. Listener / local-bound socket fallback (exact local IP first, then wildcard)
-        let listener_candidates = [
-            ListenerKey {
-                protocol: proto.clone(),
-                local_ip: src_ip.to_string(),
-                local_port: src_port,
-            },
-            ListenerKey {
-                protocol: proto.clone(),
-                local_ip: dst_ip.to_string(),
-                local_port: dst_port,
-            },
-            ListenerKey {
-                protocol: proto.clone(),
-                local_ip: wildcard_ip_for(src_ip).to_string(),
-                local_port: src_port,
-            },
-            ListenerKey {
-                protocol: proto,
-                local_ip: wildcard_ip_for(dst_ip).to_string(),
-                local_port: dst_port,
-            },
-        ];
+        // 3. Listener / local-bound socket fallback (direction-gated)
+        let mut listener_candidates: Vec<ListenerKey> = Vec::with_capacity(4);
+        match direction {
+            Direction::Egress => {
+                listener_candidates.push(ListenerKey {
+                    protocol: proto.clone(),
+                    local_ip: src_ip.to_string(),
+                    local_port: src_port,
+                });
+                listener_candidates.push(ListenerKey {
+                    protocol: proto,
+                    local_ip: wildcard_ip_for(src_ip).to_string(),
+                    local_port: src_port,
+                });
+            }
+            Direction::Ingress => {
+                listener_candidates.push(ListenerKey {
+                    protocol: proto.clone(),
+                    local_ip: dst_ip.to_string(),
+                    local_port: dst_port,
+                });
+                listener_candidates.push(ListenerKey {
+                    protocol: proto,
+                    local_ip: wildcard_ip_for(dst_ip).to_string(),
+                    local_port: dst_port,
+                });
+            }
+            Direction::Loopback => {
+                listener_candidates.push(ListenerKey {
+                    protocol: proto.clone(),
+                    local_ip: src_ip.to_string(),
+                    local_port: src_port,
+                });
+                listener_candidates.push(ListenerKey {
+                    protocol: proto.clone(),
+                    local_ip: dst_ip.to_string(),
+                    local_port: dst_port,
+                });
+                listener_candidates.push(ListenerKey {
+                    protocol: proto.clone(),
+                    local_ip: wildcard_ip_for(src_ip).to_string(),
+                    local_port: src_port,
+                });
+                listener_candidates.push(ListenerKey {
+                    protocol: proto,
+                    local_ip: wildcard_ip_for(dst_ip).to_string(),
+                    local_port: dst_port,
+                });
+            }
+            Direction::Unknown => {
+                // Do not match wildcard (0.0.0.0 / ::) listeners when packet direction is unknown.
+                if !is_unspecified_ip(src_ip) {
+                    listener_candidates.push(ListenerKey {
+                        protocol: proto.clone(),
+                        local_ip: src_ip.to_string(),
+                        local_port: src_port,
+                    });
+                }
+                if !is_unspecified_ip(dst_ip) {
+                    listener_candidates.push(ListenerKey {
+                        protocol: proto,
+                        local_ip: dst_ip.to_string(),
+                        local_port: dst_port,
+                    });
+                }
+            }
+        }
 
         for lkey in &listener_candidates {
             if let Some(sock) = self.listener_sockets.get(lkey) {
@@ -783,17 +880,97 @@ impl FlowCorrelator {
         self.next_cache_seq
     }
 
+    fn evict_flows_if_needed(&mut self, now_ns: i64) {
+        if self.flows.len() >= (FLOW_CACHE_MAX_ENTRIES * 3) / 4 {
+            while let Some((front_key, front_seq)) = self.flow_order.front() {
+                let is_tombstone = self
+                    .flows
+                    .get(front_key)
+                    .is_none_or(|s| s.last_activity_seq != *front_seq);
+                if is_tombstone {
+                    self.flow_order.pop_front();
+                    continue;
+                }
+                let should_evict_idle_or_closed = self.flows.get(front_key).is_some_and(|s| {
+                    s.is_terminal
+                        || (now_ns >= s.record.end_ns
+                            && now_ns.saturating_sub(s.record.end_ns) > FLOW_IDLE_TTL_NS)
+                });
+                if !should_evict_idle_or_closed {
+                    break;
+                }
+                let fk = front_key.clone();
+                self.flow_order.pop_front();
+                if let Some(removed) = self.flows.remove(&fk) {
+                    if removed.is_terminal {
+                        self.closed_flow_count = self.closed_flow_count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        if self.flows.len() < FLOW_CACHE_MAX_ENTRIES {
+            return;
+        }
+
+        if self.closed_flow_count > 0 {
+            self.flows.retain(|_, state| {
+                let idle_expired = now_ns >= state.record.end_ns
+                    && now_ns.saturating_sub(state.record.end_ns) > FLOW_IDLE_TTL_NS;
+                !state.is_terminal && !idle_expired
+            });
+            self.closed_flow_count = 0;
+            self.compact_flow_order();
+        }
+
+        while self.flows.len() >= FLOW_CACHE_MAX_ENTRIES {
+            let Some((front_key, front_seq)) = self.flow_order.pop_front() else {
+                break;
+            };
+            if self
+                .flows
+                .get(&front_key)
+                .is_some_and(|s| s.last_activity_seq == front_seq)
+            {
+                if let Some(removed) = self.flows.remove(&front_key) {
+                    if removed.is_terminal {
+                        self.closed_flow_count = self.closed_flow_count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn compact_flow_order(&mut self) {
+        let flows = &self.flows;
+        self.flow_order
+            .retain(|(k, seq)| flows.get(k).is_some_and(|s| s.last_activity_seq == *seq));
+    }
+
     fn insert_pending_dns_query(
         &mut self,
         key: PendingDnsKey,
         timestamp_ns: i64,
         process_id: Option<u32>,
     ) {
+        if self.pending_dns_order.len() >= PENDING_DNS_MAX_ENTRIES * 2 {
+            let queries = &self.pending_dns_queries;
+            self.pending_dns_order.retain(|(k, ts, seq)| {
+                queries.get(k).is_some_and(|e| e.seq_id == *seq)
+                    && !(timestamp_ns >= *ts && timestamp_ns.saturating_sub(*ts) > DNS_CACHE_TTL_NS)
+            });
+        }
+
         while let Some((front_key, front_ts, front_seq)) = self.pending_dns_order.front() {
+            let is_tombstone = self
+                .pending_dns_queries
+                .get(front_key)
+                .is_none_or(|e| e.seq_id != *front_seq);
             let expired = timestamp_ns >= *front_ts
                 && timestamp_ns.saturating_sub(*front_ts) > DNS_CACHE_TTL_NS;
-            let overflow = self.pending_dns_queries.len() >= PENDING_DNS_MAX_ENTRIES;
-            if !expired && !overflow {
+            let map_overflow = self.pending_dns_queries.len() >= PENDING_DNS_MAX_ENTRIES;
+            let queue_overflow = self.pending_dns_order.len() >= PENDING_DNS_MAX_ENTRIES * 2;
+            if !is_tombstone && !expired && !map_overflow && !queue_overflow {
                 break;
             }
             let fk = front_key.clone();
@@ -913,15 +1090,16 @@ fn update_tcp_state_and_metrics(
     orig_len: u32,
     timestamp_ns: i64,
     is_from_init: bool,
-) {
+) -> bool {
     let Some(flags) = frame.tcp_flags else {
-        return;
+        return false;
     };
 
     let is_syn = (flags & TCP_SYN) != 0;
     let is_ack = (flags & TCP_ACK) != 0;
     let is_fin = (flags & TCP_FIN) != 0;
     let is_rst = (flags & TCP_RST) != 0;
+    let mut is_retransmit = false;
 
     // 1. Handshake RTT: first SYN -> first opposite-direction SYN-ACK
     if is_syn && !is_ack {
@@ -958,6 +1136,7 @@ fn update_tcp_state_and_metrics(
                     Some(highest_next) => {
                         if seq_lt(seq, highest_next) {
                             state.record.retransmits += 1;
+                            is_retransmit = true;
                         }
                         if seq_lt(highest_next, end_seq) {
                             *highest_slot = Some(end_seq);
@@ -971,7 +1150,7 @@ fn update_tcp_state_and_metrics(
     // 3. TCP state transitions
     if is_rst {
         state.record.tcp_state = Some("RESET".to_string());
-        return;
+        return is_retransmit;
     }
 
     if is_syn && !is_ack {
@@ -981,7 +1160,7 @@ fn update_tcp_state_and_metrics(
         ) {
             state.record.tcp_state = Some("SYN_SENT".to_string());
         }
-        return;
+        return is_retransmit;
     }
 
     if is_syn && is_ack {
@@ -991,7 +1170,7 @@ fn update_tcp_state_and_metrics(
         ) {
             state.record.tcp_state = Some("SYN_RECEIVED".to_string());
         }
-        return;
+        return is_retransmit;
     }
 
     if is_fin {
@@ -1003,7 +1182,7 @@ fn update_tcp_state_and_metrics(
         if !matches!(state.record.tcp_state.as_deref(), Some("RESET" | "CLOSED")) {
             state.record.tcp_state = Some("FIN_WAIT".to_string());
         }
-        return;
+        return is_retransmit;
     }
 
     if is_ack {
@@ -1016,6 +1195,8 @@ fn update_tcp_state_and_metrics(
             state.record.tcp_state = Some("ESTABLISHED".to_string());
         }
     }
+
+    is_retransmit
 }
 
 fn build_tls_session(
@@ -1088,6 +1269,12 @@ fn build_http_request(
             confidence: Confidence::Exact,
         })
     } else {
+        if http
+            .status_code
+            .is_some_and(|code| (100..200).contains(&code))
+        {
+            return None;
+        }
         let req = state.pending_http.pop_front()?;
         Some(HttpRequest {
             http_id: req.http_id,
@@ -1104,32 +1291,8 @@ fn build_http_request(
 }
 
 fn estimate_tcp_payload_len(frame: &DissectedFrame, orig_len: u32) -> usize {
-    if let Some(ipv4_layer) = frame.layers.layers.iter().find(|l| l.layer_name == "IPv4") {
-        if let Some(total_len) = ipv4_layer
-            .fields
-            .iter()
-            .find(|f| f.name == "Total Length")
-            .and_then(|f| f.value.parse::<usize>().ok())
-        {
-            let ip_and_tcp_hdr = frame
-                .l4_end_offset
-                .saturating_sub(frame.layers.l2_end_offset);
-            return total_len.saturating_sub(ip_and_tcp_hdr);
-        }
-    }
-
-    if let Some(ipv6_layer) = frame.layers.layers.iter().find(|l| l.layer_name == "IPv6") {
-        if let Some(payload_len) = ipv6_layer
-            .fields
-            .iter()
-            .find(|f| f.name == "Payload Length")
-            .and_then(|f| f.value.parse::<usize>().ok())
-        {
-            let exts_and_tcp_hdr = frame
-                .l4_end_offset
-                .saturating_sub(frame.layers.l2_end_offset.saturating_add(40));
-            return payload_len.saturating_sub(exts_and_tcp_hdr);
-        }
+    if let Some(len) = frame.wire_payload_len {
+        return len;
     }
 
     if frame.payload_sha256.is_some() || (orig_len as usize) > frame.l4_end_offset {
@@ -2043,7 +2206,12 @@ mod tests {
             false,
             &[],
         );
-        let inbound_frame = dissect_frame(LinkType::Ethernet, &inbound_raw, &[], &[]);
+        let inbound_frame = dissect_frame(
+            LinkType::Ethernet,
+            &inbound_raw,
+            &[std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2))],
+            &[],
+        );
         let inbound_out = full_correlator.ingest_packet(
             "Wi-Fi",
             2_100_000,
@@ -2319,5 +2487,1049 @@ mod tests {
         assert_eq!(arp_out.packet.flow_id, None);
         assert_eq!(arp_out.packet.l4_protocol, "ARP");
         assert_eq!(arp_out.packet.confidence, Confidence::Unknown);
+    }
+
+    #[test]
+    fn egress_flow_to_remote_443_does_not_match_local_wildcard_443_listener_and_unknown_direction_skips_wildcard(
+    ) {
+        let mut correlator =
+            FlowCorrelator::new("sess-dir".to_string(), PrivacyMode::MetadataFirst);
+        correlator.update_sockets(
+            &[
+                SocketSnapshot {
+                    protocol: "TCP".to_string(),
+                    local_ip: "0.0.0.0".to_string(),
+                    local_port: 443,
+                    remote_ip: None,
+                    remote_port: None,
+                    state: Some("LISTEN".to_string()),
+                    pid: Some(7777),
+                    process_name: Some("local-https.exe".to_string()),
+                    exe_path: None,
+                    observed_at_ns: 1_000_000,
+                    source: "iphelper".to_string(),
+                    confidence: Confidence::Verified,
+                },
+                SocketSnapshot {
+                    protocol: "TCP".to_string(),
+                    local_ip: "::".to_string(),
+                    local_port: 443,
+                    remote_ip: None,
+                    remote_port: None,
+                    state: Some("LISTEN".to_string()),
+                    pid: Some(7779),
+                    process_name: Some("local-v6.exe".to_string()),
+                    exe_path: None,
+                    observed_at_ns: 1_000_000,
+                    source: "iphelper".to_string(),
+                    confidence: Confidence::Verified,
+                },
+                SocketSnapshot {
+                    protocol: "UDP".to_string(),
+                    local_ip: "0.0.0.0".to_string(),
+                    local_port: 5353,
+                    remote_ip: None,
+                    remote_port: None,
+                    state: None,
+                    pid: Some(8888),
+                    process_name: Some("mdns.exe".to_string()),
+                    exe_path: None,
+                    observed_at_ns: 1_000_000,
+                    source: "iphelper".to_string(),
+                    confidence: Confidence::Verified,
+                },
+            ],
+            &[],
+        );
+
+        let local_ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2))];
+
+        // 1. Outbound Egress TCP SYN to remote :443 MUST NOT attribute to local 0.0.0.0:443 listener
+        let egress_raw = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            55555,
+            443,
+            100,
+            None,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let egress_frame = dissect_frame(LinkType::Ethernet, &egress_raw, &local_ips, &[]);
+        assert_eq!(egress_frame.direction, crate::model::Direction::Egress);
+        let egress_out = correlator.ingest_packet(
+            "Wi-Fi",
+            2_000_000,
+            54,
+            54,
+            &egress_frame,
+            "seg.pcapng",
+            1,
+            54,
+            "npcap",
+        );
+        let egress_flow = egress_out.flow.unwrap();
+        assert_eq!(egress_flow.process_id, None);
+        assert_eq!(egress_flow.attribution_confidence, Confidence::Unknown);
+
+        // 2. Direction::Unknown MUST NOT match wildcard 0.0.0.0:443 listener
+        let unknown_raw = build_tcp_frame(
+            [192, 168, 1, 50],
+            [198, 51, 100, 10],
+            55556,
+            443,
+            100,
+            None,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let unknown_frame = dissect_frame(LinkType::Ethernet, &unknown_raw, &local_ips, &[]);
+        assert_eq!(unknown_frame.direction, crate::model::Direction::Unknown);
+        let unknown_flow = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                2_100_000,
+                54,
+                54,
+                &unknown_frame,
+                "seg.pcapng",
+                2,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(unknown_flow.process_id, None);
+        assert_eq!(unknown_flow.attribution_confidence, Confidence::Unknown);
+
+        // 3. Egress from local bound UDP socket (src_port == 5353) matches 0.0.0.0:5353
+        let mdns_raw = build_udp_frame([10, 0, 0, 2], [224, 0, 0, 251], 5353, 5353, b"mdns");
+        let mdns_frame = dissect_frame(LinkType::Ethernet, &mdns_raw, &local_ips, &[]);
+        assert_eq!(mdns_frame.direction, crate::model::Direction::Egress);
+        let mdns_flow = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                2_200_000,
+                mdns_raw.len() as u32,
+                mdns_raw.len() as u32,
+                &mdns_frame,
+                "seg.pcapng",
+                3,
+                42,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(mdns_flow.process_id, Some(8888));
+        assert_eq!(mdns_flow.attribution_confidence, Confidence::Verified);
+
+        // 4. IPv6 Egress to :443 does NOT match :::443 listener; IPv6 Ingress to :443 DOES match :::443
+        let v6_local = [std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0, 0, 0, 0, 0, 1,
+        ))];
+        let v6_egress_b = PacketBuilder::ethernet2(
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x02],
+        )
+        .ipv6(
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [
+                0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+            ],
+            64,
+        )
+        .tcp(55557, 443, 1, 65535)
+        .syn();
+        let mut v6_egress_raw = Vec::with_capacity(v6_egress_b.size(0));
+        v6_egress_b.write(&mut v6_egress_raw, &[]).unwrap();
+        let v6_egress_f = dissect_frame(LinkType::Ethernet, &v6_egress_raw, &v6_local, &[]);
+        assert_eq!(v6_egress_f.direction, Direction::Egress);
+        let v6_egress_flow = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                2_300_000,
+                74,
+                74,
+                &v6_egress_f,
+                "seg.pcapng",
+                4,
+                74,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(v6_egress_flow.process_id, None);
+        assert_eq!(v6_egress_flow.attribution_confidence, Confidence::Unknown);
+
+        let v6_ingress_b = PacketBuilder::ethernet2(
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x02],
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+        )
+        .ipv6(
+            [
+                0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+            ],
+            [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            64,
+        )
+        .tcp(55558, 443, 1, 65535)
+        .syn();
+        let mut v6_ingress_raw = Vec::with_capacity(v6_ingress_b.size(0));
+        v6_ingress_b.write(&mut v6_ingress_raw, &[]).unwrap();
+        let v6_ingress_f = dissect_frame(LinkType::Ethernet, &v6_ingress_raw, &v6_local, &[]);
+        assert_eq!(v6_ingress_f.direction, Direction::Ingress);
+        let v6_ingress_flow = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                2_400_000,
+                74,
+                74,
+                &v6_ingress_f,
+                "seg.pcapng",
+                5,
+                74,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(v6_ingress_flow.process_id, Some(7779));
+        assert_eq!(v6_ingress_flow.attribution_confidence, Confidence::Verified);
+    }
+
+    #[test]
+    fn tcp_five_tuple_reuse_after_closed_and_reset_starts_fresh_flow() {
+        let mut correlator =
+            FlowCorrelator::new("sess-reuse".to_string(), PrivacyMode::MetadataFirst);
+
+        // Connection 1 on 10.0.0.2:51000 -> 1.1.1.1:443
+        let syn1 = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            51000,
+            443,
+            5000,
+            None,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let syn1_f = dissect_frame(LinkType::Ethernet, &syn1, &[], &[]);
+        let f1 = correlator
+            .ingest_packet(
+                "Wi-Fi", 10_000_000, 54, 54, &syn1_f, "s.pcapng", 1, 54, "npcap",
+            )
+            .flow
+            .unwrap();
+
+        let synack1 = build_tcp_frame(
+            [1, 1, 1, 1],
+            [10, 0, 0, 2],
+            443,
+            51000,
+            9000,
+            Some(5001),
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let synack1_f = dissect_frame(LinkType::Ethernet, &synack1, &[], &[]);
+        let f1_sa = correlator
+            .ingest_packet(
+                "Wi-Fi", 30_000_000, 54, 54, &synack1_f, "s.pcapng", 2, 54, "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(f1_sa.handshake_rtt_ms, Some(20.0));
+
+        let data1 = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            51000,
+            443,
+            5001,
+            Some(9001),
+            false,
+            false,
+            false,
+            true,
+            b"payload-01",
+        );
+        let data1_f = dissect_frame(LinkType::Ethernet, &data1, &[], &[]);
+        correlator.ingest_packet(
+            "Wi-Fi",
+            31_000_000,
+            data1.len() as u32,
+            data1.len() as u32,
+            &data1_f,
+            "s.pcapng",
+            3,
+            54,
+            "npcap",
+        );
+
+        let fin1 = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            51000,
+            443,
+            5011,
+            Some(9001),
+            false,
+            true,
+            false,
+            false,
+            &[],
+        );
+        let fin1_f = dissect_frame(LinkType::Ethernet, &fin1, &[], &[]);
+        correlator.ingest_packet(
+            "Wi-Fi", 32_000_000, 54, 54, &fin1_f, "s.pcapng", 4, 54, "npcap",
+        );
+
+        let fin2 = build_tcp_frame(
+            [1, 1, 1, 1],
+            [10, 0, 0, 2],
+            443,
+            51000,
+            9001,
+            Some(5012),
+            false,
+            true,
+            false,
+            false,
+            &[],
+        );
+        let fin2_f = dissect_frame(LinkType::Ethernet, &fin2, &[], &[]);
+        correlator.ingest_packet(
+            "Wi-Fi", 33_000_000, 54, 54, &fin2_f, "s.pcapng", 5, 54, "npcap",
+        );
+
+        let ack_close = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            51000,
+            443,
+            5012,
+            Some(9002),
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let ack_close_f = dissect_frame(LinkType::Ethernet, &ack_close, &[], &[]);
+        let closed_flow = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                34_000_000,
+                54,
+                54,
+                &ack_close_f,
+                "s.pcapng",
+                6,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(closed_flow.tcp_state.as_deref(), Some("CLOSED"));
+
+        // Connection 2 reuses the exact same 5-tuple with a smaller ISN (seq = 100 < 5012)
+        let syn2 = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            51000,
+            443,
+            100,
+            None,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let syn2_f = dissect_frame(LinkType::Ethernet, &syn2, &[], &[]);
+        let f2 = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                100_000_000,
+                54,
+                54,
+                &syn2_f,
+                "s.pcapng",
+                7,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_ne!(f2.flow_id, f1.flow_id);
+        assert_eq!(f2.packet_count, 1);
+        assert_eq!(f2.retransmits, 0);
+        assert_eq!(f2.handshake_rtt_ms, None);
+        assert_eq!(f2.tcp_state.as_deref(), Some("SYN_SENT"));
+
+        let synack2 = build_tcp_frame(
+            [1, 1, 1, 1],
+            [10, 0, 0, 2],
+            443,
+            51000,
+            300,
+            Some(101),
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let synack2_f = dissect_frame(LinkType::Ethernet, &synack2, &[], &[]);
+        let f2_sa = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                112_000_000,
+                54,
+                54,
+                &synack2_f,
+                "s.pcapng",
+                8,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(f2_sa.handshake_rtt_ms, Some(12.0));
+
+        let ack2 = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            51000,
+            443,
+            101,
+            Some(301),
+            false,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let ack2_f = dissect_frame(LinkType::Ethernet, &ack2, &[], &[]);
+        let f2_est = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                113_000_000,
+                54,
+                54,
+                &ack2_f,
+                "s.pcapng",
+                9,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(f2_est.tcp_state.as_deref(), Some("ESTABLISHED"));
+        assert_eq!(f2_est.retransmits, 0);
+
+        let data2 = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            51000,
+            443,
+            101,
+            Some(301),
+            false,
+            false,
+            false,
+            true,
+            b"fresh-data",
+        );
+        let data2_f = dissect_frame(LinkType::Ethernet, &data2, &[], &[]);
+        let f2_data = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                114_000_000,
+                data2.len() as u32,
+                data2.len() as u32,
+                &data2_f,
+                "s.pcapng",
+                10,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(f2_data.flow_id, f2.flow_id);
+        assert_eq!(f2_data.retransmits, 0);
+        assert_eq!(f2_data.tcp_state.as_deref(), Some("ESTABLISHED"));
+
+        // Reuse after RESET also creates a fresh flow
+        let rst2 = build_tcp_frame(
+            [1, 1, 1, 1],
+            [10, 0, 0, 2],
+            443,
+            51000,
+            301,
+            Some(111),
+            false,
+            false,
+            true,
+            false,
+            &[],
+        );
+        let rst2_f = dissect_frame(LinkType::Ethernet, &rst2, &[], &[]);
+        let f2_rst = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                115_000_000,
+                54,
+                54,
+                &rst2_f,
+                "s.pcapng",
+                11,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_eq!(f2_rst.tcp_state.as_deref(), Some("RESET"));
+
+        let syn3_f = dissect_frame(LinkType::Ethernet, &syn2, &[], &[]);
+        let f3 = correlator
+            .ingest_packet(
+                "Wi-Fi",
+                120_000_000,
+                54,
+                54,
+                &syn3_f,
+                "s.pcapng",
+                12,
+                54,
+                "npcap",
+            )
+            .flow
+            .unwrap();
+        assert_ne!(f3.flow_id, f2.flow_id);
+        assert_eq!(f3.tcp_state.as_deref(), Some("SYN_SENT"));
+        assert_eq!(f3.packet_count, 1);
+    }
+
+    #[test]
+    fn flow_map_and_pending_dns_order_remain_strictly_bounded() {
+        let mut correlator =
+            FlowCorrelator::new("sess-bound".to_string(), PrivacyMode::MetadataFirst);
+
+        // 1. Overflow flows past FLOW_CACHE_MAX_ENTRIES (16_384)
+        let base_syn = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            1000,
+            443,
+            1,
+            None,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let mut template_frame = dissect_frame(LinkType::Ethernet, &base_syn, &[], &[]);
+        for idx in 0..(FLOW_CACHE_MAX_ENTRIES + 50) {
+            template_frame.src_port = Some((idx & 0xffff) as u16);
+            template_frame.dst_port = Some(443 + ((idx >> 16) as u16));
+            correlator.ingest_packet(
+                "Wi-Fi",
+                1_000_000 + idx as i64,
+                54,
+                54,
+                &template_frame,
+                "seg.pcapng",
+                (idx + 1) as u32,
+                54,
+                "npcap",
+            );
+        }
+        assert!(correlator.flows.len() <= FLOW_CACHE_MAX_ENTRIES);
+        assert!(correlator.flow_order.len() <= FLOW_CACHE_MAX_ENTRIES * 2);
+
+        // 2. Closed/RESET flows are evicted preferentially over active flows at capacity
+        let mut prio_correlator =
+            FlowCorrelator::new("sess-prio".to_string(), PrivacyMode::MetadataFirst);
+        let mut active_frame = dissect_frame(LinkType::Ethernet, &base_syn, &[], &[]);
+        active_frame.src_port = Some(1);
+        active_frame.dst_port = Some(9999);
+        let active_key = FlowKey {
+            interface_name: "Wi-Fi".to_string(),
+            protocol: "TCP".to_string(),
+            ep_a: Endpoint {
+                ip: "1.1.1.1".to_string(),
+                port: 9999,
+            },
+            ep_b: Endpoint {
+                ip: "10.0.0.2".to_string(),
+                port: 1,
+            },
+        };
+        prio_correlator.ingest_packet(
+            "Wi-Fi",
+            1_000,
+            54,
+            54,
+            &active_frame,
+            "s.pcapng",
+            1,
+            54,
+            "npcap",
+        );
+
+        let mut rst_frame = dissect_frame(LinkType::Ethernet, &base_syn, &[], &[]);
+        rst_frame.tcp_flags = Some(TCP_RST);
+        for idx in 1..FLOW_CACHE_MAX_ENTRIES {
+            rst_frame.src_port = Some((idx & 0xffff) as u16);
+            rst_frame.dst_port = Some(443 + ((idx >> 16) as u16));
+            prio_correlator.ingest_packet(
+                "Wi-Fi",
+                2_000 + idx as i64,
+                54,
+                54,
+                &rst_frame,
+                "s.pcapng",
+                (idx + 1) as u32,
+                54,
+                "npcap",
+            );
+        }
+        assert_eq!(prio_correlator.flows.len(), FLOW_CACHE_MAX_ENTRIES);
+        // Inserting one more active flow triggers terminal eviction while preserving the open active flow
+        let mut extra_frame = active_frame.clone();
+        extra_frame.src_port = Some(65000);
+        extra_frame.dst_port = Some(9998);
+        prio_correlator.ingest_packet(
+            "Wi-Fi",
+            50_000,
+            54,
+            54,
+            &extra_frame,
+            "s.pcapng",
+            1,
+            54,
+            "npcap",
+        );
+        assert!(prio_correlator.flows.contains_key(&active_key));
+        assert!(prio_correlator.flows.len() <= FLOW_CACHE_MAX_ENTRIES);
+
+        // 3. Elephant flow sending > FLOW_CACHE_MAX_ENTRIES * 3 packets does not bloat flow_order
+        template_frame.src_port = Some(60000);
+        template_frame.dst_port = Some(8443);
+        template_frame.tcp_flags = Some(TCP_ACK);
+        for i in 0..(FLOW_CACHE_MAX_ENTRIES * 2 + 100) {
+            correlator.ingest_packet(
+                "Wi-Fi",
+                100_000_000 + i as i64,
+                54,
+                54,
+                &template_frame,
+                "seg.pcapng",
+                1,
+                54,
+                "npcap",
+            );
+        }
+        assert!(correlator.flows.len() <= FLOW_CACHE_MAX_ENTRIES);
+        assert!(correlator.flow_order.len() <= FLOW_CACHE_MAX_ENTRIES * 2);
+
+        // 3. Pending DNS tombstones: 1 unanswered query at front + PENDING_DNS_MAX_ENTRIES * 3 answered queries
+        let q_keep = build_dns_query_bytes(0x0001, "keep.example.com");
+        let q_keep_raw = build_udp_frame([10, 0, 0, 2], [8, 8, 8, 8], 40000, 53, &q_keep);
+        let q_keep_frame = dissect_frame(LinkType::Ethernet, &q_keep_raw, &[], &[]);
+        correlator.ingest_packet(
+            "Wi-Fi",
+            200_000_000,
+            q_keep_raw.len() as u32,
+            q_keep_raw.len() as u32,
+            &q_keep_frame,
+            "seg.pcapng",
+            1,
+            42,
+            "npcap",
+        );
+
+        let mut q_frame = q_keep_frame.clone();
+        let mut r_frame = dissect_frame(
+            LinkType::Ethernet,
+            &build_udp_frame(
+                [8, 8, 8, 8],
+                [10, 0, 0, 2],
+                53,
+                40001,
+                &build_dns_response_a_bytes(1, "tmp.example.com", [1, 2, 3, 4]),
+            ),
+            &[],
+            &[],
+        );
+
+        for idx in 0..(PENDING_DNS_MAX_ENTRIES * 3) {
+            let tx = ((idx % 60_000) + 2) as u16;
+            let sport = (40001 + (idx % 20_000)) as u16;
+            let ts = 200_000_000 + (idx as i64) * 10;
+
+            q_frame.src_port = Some(sport);
+            if let Some(d) = q_frame.dns.as_mut() {
+                d.transaction_id = tx;
+            }
+            correlator.ingest_packet("Wi-Fi", ts, 60, 60, &q_frame, "seg.pcapng", 2, 42, "npcap");
+
+            r_frame.dst_port = Some(sport);
+            if let Some(d) = r_frame.dns.as_mut() {
+                d.transaction_id = tx;
+            }
+            correlator.ingest_packet(
+                "Wi-Fi",
+                ts + 5,
+                80,
+                80,
+                &r_frame,
+                "seg.pcapng",
+                3,
+                42,
+                "npcap",
+            );
+        }
+
+        assert!(correlator.pending_dns_queries.len() <= PENDING_DNS_MAX_ENTRIES);
+        assert!(correlator.pending_dns_order.len() <= PENDING_DNS_MAX_ENTRIES * 2);
+
+        // Confirm the front unanswered query remained alive and resolves cleanly
+        let r_keep = build_dns_response_a_bytes(0x0001, "keep.example.com", [9, 9, 9, 9]);
+        let r_keep_raw = build_udp_frame([8, 8, 8, 8], [10, 0, 0, 2], 53, 40000, &r_keep);
+        let r_keep_frame = dissect_frame(LinkType::Ethernet, &r_keep_raw, &[], &[]);
+        let r_keep_out = correlator.ingest_packet(
+            "Wi-Fi",
+            250_000_000,
+            r_keep_raw.len() as u32,
+            r_keep_raw.len() as u32,
+            &r_keep_frame,
+            "seg.pcapng",
+            4,
+            42,
+            "npcap",
+        );
+        assert_eq!(r_keep_out.dns_event.and_then(|d| d.latency_ms), Some(50.0));
+    }
+
+    #[test]
+    fn http_retransmit_and_100_continue_interim_response_handling() {
+        let mut correlator = FlowCorrelator::new("sess-http".to_string(), PrivacyMode::FullPayload);
+
+        let post_payload =
+            b"POST /upload HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\n\r\n";
+        let post_raw = build_tcp_frame(
+            [10, 0, 0, 2],
+            [93, 184, 216, 34],
+            50200,
+            80,
+            1000,
+            Some(2000),
+            false,
+            false,
+            false,
+            true,
+            post_payload,
+        );
+        let post_frame = dissect_frame(LinkType::Ethernet, &post_raw, &[], &[]);
+
+        // 1. Initial POST request emits HttpRequest
+        let out1 = correlator.ingest_packet(
+            "Wi-Fi",
+            1_000_000,
+            post_raw.len() as u32,
+            post_raw.len() as u32,
+            &post_frame,
+            "seg.pcapng",
+            1,
+            54,
+            "npcap",
+        );
+        let req1 = out1.http_request.expect("expected POST HttpRequest");
+        assert_eq!(req1.method, "POST");
+        assert_eq!(req1.path.as_deref(), Some("/upload"));
+
+        // 2. Retransmitted POST (same seq) increments retransmits and skips duplicate HttpRequest
+        let out_retx = correlator.ingest_packet(
+            "Wi-Fi",
+            2_000_000,
+            post_raw.len() as u32,
+            post_raw.len() as u32,
+            &post_frame,
+            "seg.pcapng",
+            2,
+            54,
+            "npcap",
+        );
+        assert_eq!(out_retx.flow.as_ref().map(|f| f.retransmits), Some(1));
+        assert_eq!(out_retx.http_request, None);
+
+        // 3. Interim 100 Continue response does NOT pop pending_http
+        let resp_100_raw = build_tcp_frame(
+            [93, 184, 216, 34],
+            [10, 0, 0, 2],
+            80,
+            50200,
+            2000,
+            Some(1000 + post_payload.len() as u32),
+            false,
+            false,
+            false,
+            true,
+            b"HTTP/1.1 100 Continue\r\n\r\n",
+        );
+        let resp_100_frame = dissect_frame(LinkType::Ethernet, &resp_100_raw, &[], &[]);
+        let out_100 = correlator.ingest_packet(
+            "Wi-Fi",
+            3_000_000,
+            resp_100_raw.len() as u32,
+            resp_100_raw.len() as u32,
+            &resp_100_frame,
+            "seg.pcapng",
+            3,
+            54,
+            "npcap",
+        );
+        assert_eq!(out_100.http_request, None);
+
+        // 4. Final 200 OK response matches original POST request
+        let resp_200_raw = build_tcp_frame(
+            [93, 184, 216, 34],
+            [10, 0, 0, 2],
+            80,
+            50200,
+            2000 + 25,
+            Some(1000 + post_payload.len() as u32),
+            false,
+            false,
+            false,
+            true,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        let resp_200_frame = dissect_frame(LinkType::Ethernet, &resp_200_raw, &[], &[]);
+        let out_200 = correlator.ingest_packet(
+            "Wi-Fi",
+            4_000_000,
+            resp_200_raw.len() as u32,
+            resp_200_raw.len() as u32,
+            &resp_200_frame,
+            "seg.pcapng",
+            4,
+            54,
+            "npcap",
+        );
+        let req_done = out_200.http_request.expect("expected 200 OK correlation");
+        assert_eq!(req_done.http_id, req1.http_id);
+        assert_eq!(req_done.method, "POST");
+        assert_eq!(req_done.status_code, Some(200));
+    }
+
+    #[test]
+    fn tcp_sequence_wraparound_across_u32_max_no_false_retransmit() {
+        let mut correlator =
+            FlowCorrelator::new("sess-wrap".to_string(), PrivacyMode::MetadataFirst);
+
+        // SYN at u32::MAX - 5 -> next_seq = u32::MAX - 4
+        let syn_raw = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            53000,
+            443,
+            u32::MAX - 5,
+            None,
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        let syn_f = dissect_frame(LinkType::Ethernet, &syn_raw, &[], &[]);
+        correlator.ingest_packet("Wi-Fi", 1_000, 54, 54, &syn_f, "s.pcapng", 1, 54, "npcap");
+
+        // Data 1 at u32::MAX - 4, len 10 -> wraps across u32::MAX to 5 (next_seq = 5)
+        let d1_raw = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            53000,
+            443,
+            u32::MAX - 4,
+            Some(100),
+            false,
+            false,
+            false,
+            true,
+            b"0123456789",
+        );
+        let d1_f = dissect_frame(LinkType::Ethernet, &d1_raw, &[], &[]);
+        let out1 = correlator.ingest_packet(
+            "Wi-Fi",
+            2_000,
+            d1_raw.len() as u32,
+            d1_raw.len() as u32,
+            &d1_f,
+            "s.pcapng",
+            2,
+            54,
+            "npcap",
+        );
+        assert_eq!(out1.flow.unwrap().retransmits, 0);
+
+        // Data 2 at wrapped seq = 5 -> NOT a retransmit!
+        let d2_raw = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            53000,
+            443,
+            5,
+            Some(100),
+            false,
+            false,
+            false,
+            true,
+            b"abcdefghij",
+        );
+        let d2_f = dissect_frame(LinkType::Ethernet, &d2_raw, &[], &[]);
+        let out2 = correlator.ingest_packet(
+            "Wi-Fi",
+            3_000,
+            d2_raw.len() as u32,
+            d2_raw.len() as u32,
+            &d2_f,
+            "s.pcapng",
+            3,
+            54,
+            "npcap",
+        );
+        assert_eq!(out2.flow.unwrap().retransmits, 0);
+
+        // Retransmission of Data 1 at u32::MAX - 4 -> detected as 1 retransmit!
+        let out3 = correlator.ingest_packet(
+            "Wi-Fi",
+            4_000,
+            d1_raw.len() as u32,
+            d1_raw.len() as u32,
+            &d1_f,
+            "s.pcapng",
+            4,
+            54,
+            "npcap",
+        );
+        assert_eq!(out3.flow.unwrap().retransmits, 1);
+    }
+
+    #[test]
+    fn non_port_icmp_flow_correlates_on_interface_and_tso_zero_len_works() {
+        let mut correlator =
+            FlowCorrelator::new("sess-icmp".to_string(), PrivacyMode::MetadataFirst);
+
+        // 1. ICMPv4 Echo Request + Echo Reply
+        let req_b = PacketBuilder::ethernet2(
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x02],
+        )
+        .ipv4([10, 0, 0, 2], [8, 8, 8, 8], 64)
+        .icmpv4_echo_request(1, 1);
+        let mut req_raw = Vec::with_capacity(req_b.size(4));
+        req_b.write(&mut req_raw, b"ping").unwrap();
+        let req_f = dissect_frame(LinkType::Ethernet, &req_raw, &[], &[]);
+        let req_out = correlator.ingest_packet(
+            "Wi-Fi",
+            1_000,
+            req_raw.len() as u32,
+            req_raw.len() as u32,
+            &req_f,
+            "s.pcapng",
+            1,
+            req_f.l4_end_offset as u32,
+            "npcap",
+        );
+        let f_icmp = req_out.flow.unwrap();
+        assert_eq!(f_icmp.protocol, "ICMP");
+        assert_eq!(f_icmp.src_port, 0);
+        assert_eq!(f_icmp.dst_port, 0);
+        assert_eq!(f_icmp.process_id, None);
+        assert_eq!(f_icmp.attribution_confidence, Confidence::Unknown);
+
+        let rep_b = PacketBuilder::ethernet2(
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x02],
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+        )
+        .ipv4([8, 8, 8, 8], [10, 0, 0, 2], 64)
+        .icmpv4_echo_reply(1, 1);
+        let mut rep_raw = Vec::with_capacity(rep_b.size(4));
+        rep_b.write(&mut rep_raw, b"ping").unwrap();
+        let rep_f = dissect_frame(LinkType::Ethernet, &rep_raw, &[], &[]);
+        let rep_out = correlator.ingest_packet(
+            "Wi-Fi",
+            2_000,
+            rep_raw.len() as u32,
+            rep_raw.len() as u32,
+            &rep_f,
+            "s.pcapng",
+            2,
+            rep_f.l4_end_offset as u32,
+            "npcap",
+        );
+        let f_icmp2 = rep_out.flow.unwrap();
+        assert_eq!(f_icmp2.flow_id, f_icmp.flow_id);
+        assert_eq!(f_icmp2.packet_count, 2);
+        assert_eq!(f_icmp2.bytes_tx, req_raw.len() as u64);
+        assert_eq!(f_icmp2.bytes_rx, rep_raw.len() as u64);
+
+        // 2. Windows TSO IPv4 Total Length == 0 packet falls back to orig_len - l4_end_offset
+        let mut tso_raw = build_tcp_frame(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            54000,
+            443,
+            1000,
+            Some(2000),
+            false,
+            false,
+            false,
+            true,
+            b"tso-segment-bytes",
+        );
+        tso_raw[16] = 0;
+        tso_raw[17] = 0;
+        let tso_f = dissect_frame(LinkType::Ethernet, &tso_raw, &[], &[]);
+        assert_eq!(tso_f.wire_payload_len, None);
+        let out_tso1 = correlator.ingest_packet(
+            "Wi-Fi",
+            3_000,
+            tso_raw.len() as u32,
+            tso_raw.len() as u32,
+            &tso_f,
+            "s.pcapng",
+            3,
+            54,
+            "npcap",
+        );
+        assert_eq!(out_tso1.flow.unwrap().retransmits, 0);
+        let out_tso2 = correlator.ingest_packet(
+            "Wi-Fi",
+            4_000,
+            tso_raw.len() as u32,
+            tso_raw.len() as u32,
+            &tso_f,
+            "s.pcapng",
+            4,
+            54,
+            "npcap",
+        );
+        assert_eq!(out_tso2.flow.unwrap().retransmits, 1);
     }
 }

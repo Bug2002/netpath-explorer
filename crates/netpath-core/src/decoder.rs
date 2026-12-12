@@ -90,6 +90,9 @@ pub struct DissectedFrame {
     pub ack_num: Option<u32>,
     /// Byte offset where L7 payload begins (`<= raw.len()`).
     pub payload_offset: usize,
+    /// Authoritative on-wire L4/L7 payload length excluding L2 padding, or `None` when L4 boundary or IP length is unset (e.g. TSO offload).
+    #[serde(default)]
+    pub wire_payload_len: Option<usize>,
     /// Lowercase hex SHA-256 digest of the bounded L4/L7 payload when non-empty (excluding L2 padding).
     pub payload_sha256: Option<String>,
     /// Concise human-readable summary line for the frame table.
@@ -206,6 +209,7 @@ pub fn dissect_frame(
         seq_num: state.seq_num,
         ack_num: state.ack_num,
         payload_offset,
+        wire_payload_len: state.wire_payload_len,
         payload_sha256,
         summary: state.summary,
         layers: state.layers,
@@ -229,6 +233,7 @@ struct DissectState {
     ack_num: Option<u32>,
     has_payload_boundary: bool,
     l7_payload_len: usize,
+    wire_payload_len: Option<usize>,
     summary: String,
     layers: DecodedLayers,
     dns: Option<ParsedDns>,
@@ -252,6 +257,7 @@ impl DissectState {
             ack_num: None,
             has_payload_boundary: false,
             l7_payload_len: 0,
+            wire_payload_len: None,
             summary: String::new(),
             layers: DecodedLayers::default(),
             dns: None,
@@ -383,6 +389,7 @@ fn decode_from_lax_sliced(
     let mut is_arp = false;
     let mut ip_proto_num: Option<IpNumber> = None;
     let mut ip_payload_len = 0usize;
+    let mut ip_wire_payload_len: Option<usize> = None;
 
     match &sliced.net {
         Some(LaxNetSlice::Ipv4(ipv4)) => {
@@ -394,7 +401,8 @@ fn decode_from_lax_sliced(
                 .auth
                 .as_ref()
                 .map_or(0, |auth| auth.slice().len());
-            let l3_end = (offset + hdr.slice().len() + exts_len).min(raw.len());
+            let ip_hdr_and_exts_len = hdr.slice().len() + exts_len;
+            let l3_end = (offset + ip_hdr_and_exts_len).min(raw.len());
 
             state.src_ip = Some(src.clone());
             state.dst_ip = Some(dst.clone());
@@ -403,6 +411,10 @@ fn decode_from_lax_sliced(
             state.layers.l4_end_offset = l3_end;
             ip_proto_num = Some(ipv4.payload_ip_number());
             ip_payload_len = ipv4.payload().payload.len();
+            let total_len = usize::from(hdr.total_len());
+            if total_len >= ip_hdr_and_exts_len {
+                ip_wire_payload_len = Some(total_len - ip_hdr_and_exts_len);
+            }
 
             state.layers.layers.push(ProtocolLayer {
                 layer_name: "IPv4".to_string(),
@@ -451,6 +463,10 @@ fn decode_from_lax_sliced(
             state.layers.l4_end_offset = l3_end;
             ip_proto_num = Some(ipv6.payload().ip_number);
             ip_payload_len = ipv6.payload().payload.len();
+            let payload_length = usize::from(hdr.payload_length());
+            if payload_length > 0 && payload_length >= ext_len {
+                ip_wire_payload_len = Some(payload_length - ext_len);
+            }
 
             let mut fields = vec![
                 LayerField {
@@ -567,6 +583,8 @@ fn decode_from_lax_sliced(
             state.has_payload_boundary = true;
             let payload = tcp.payload();
             state.l7_payload_len = payload.len();
+            state.wire_payload_len =
+                ip_wire_payload_len.map(|ip_len| ip_len.saturating_sub(tcp.header_len()));
             l7_payload = Some(payload);
 
             let flags_str = format_tcp_flags(flags);
@@ -619,6 +637,12 @@ fn decode_from_lax_sliced(
             state.has_payload_boundary = true;
             let payload = udp.payload();
             state.l7_payload_len = payload.len();
+            let udp_len = usize::from(udp.length());
+            state.wire_payload_len = if udp_len >= udp.header_len() {
+                Some(udp_len - udp.header_len())
+            } else {
+                ip_wire_payload_len.map(|ip_len| ip_len.saturating_sub(udp.header_len()))
+            };
             l7_payload = Some(payload);
 
             state.layers.layers.push(ProtocolLayer {
@@ -649,6 +673,8 @@ fn decode_from_lax_sliced(
         Some(TransportSlice::Icmpv4(icmp)) => {
             let l4_end = (offset + icmp.header_len()).min(raw.len());
             state.l7_payload_len = icmp.payload().len();
+            state.wire_payload_len =
+                ip_wire_payload_len.map(|ip_len| ip_len.saturating_sub(icmp.header_len()));
             record_icmp_layer(
                 state,
                 "ICMP",
@@ -660,6 +686,8 @@ fn decode_from_lax_sliced(
         Some(TransportSlice::Icmpv6(icmp)) => {
             let l4_end = (offset + icmp.header_len()).min(raw.len());
             state.l7_payload_len = icmp.payload().len();
+            state.wire_payload_len =
+                ip_wire_payload_len.map(|ip_len| ip_len.saturating_sub(icmp.header_len()));
             record_icmp_layer(
                 state,
                 "ICMPv6",
@@ -675,6 +703,8 @@ fn decode_from_lax_sliced(
             state.layers.l4_end_offset = l4_end;
             state.has_payload_boundary = true;
             state.l7_payload_len = igmp.payload().len();
+            state.wire_payload_len =
+                ip_wire_payload_len.map(|ip_len| ip_len.saturating_sub(igmp.header_len()));
             state.layers.layers.push(ProtocolLayer {
                 layer_name: "IGMP".to_string(),
                 summary: format!(
@@ -707,6 +737,7 @@ fn decode_from_lax_sliced(
             if sliced.stop_err.is_none() {
                 state.has_payload_boundary = true;
                 state.l7_payload_len = ip_payload_len;
+                state.wire_payload_len = ip_wire_payload_len;
             }
         }
     }
@@ -2167,5 +2198,36 @@ mod tests {
             .find(|l| l.layer_name == "IGMP")
             .expect("expected IGMP layer");
         assert_eq!(igmp_layer.byte_range, Some((34, 46)));
+    }
+
+    #[test]
+    fn wire_payload_len_tracks_wire_length_padding_and_ipv4_tso_zero_total_len() {
+        // 1. Padded 60-byte Ethernet TCP SYN yields wire_payload_len == Some(0)
+        let syn_builder = PacketBuilder::ethernet2(
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x02],
+        )
+        .ipv4([10, 0, 0, 2], [1, 1, 1, 1], 64)
+        .tcp(50000, 443, 100, 65535)
+        .syn();
+        let mut syn_raw = Vec::with_capacity(60);
+        syn_builder.write(&mut syn_raw, &[]).unwrap();
+        syn_raw.resize(60, 0x00);
+        let syn_frame = dissect_frame(LinkType::Ethernet, &syn_raw, &[], &[]);
+        assert_eq!(syn_frame.wire_payload_len, Some(0));
+
+        // 2. Normal TCP HTTP packet yields exact payload length
+        let payload = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let http_raw = build_eth_ipv4_tcp([10, 0, 0, 2], [1, 1, 1, 1], 50000, 80, payload);
+        let http_frame = dissect_frame(LinkType::Ethernet, &http_raw, &[], &[]);
+        assert_eq!(http_frame.wire_payload_len, Some(payload.len()));
+
+        // 3. Windows TSO offload IPv4 frame with Total Length == 0 yields wire_payload_len == None
+        let mut tso_raw = http_raw.clone();
+        tso_raw[16] = 0;
+        tso_raw[17] = 0;
+        let tso_frame = dissect_frame(LinkType::Ethernet, &tso_raw, &[], &[]);
+        assert_eq!(tso_frame.wire_payload_len, None);
+        assert!(tso_frame.payload_sha256.is_some());
     }
 }
