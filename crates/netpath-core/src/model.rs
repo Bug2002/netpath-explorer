@@ -654,6 +654,7 @@ pub struct SensorHealth {
 
 /// User-configurable capture, privacy, and bounded retention settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     /// Privacy mode governing disk truncation and HTTP URL redaction.
     pub privacy_mode: PrivacyMode,
@@ -703,7 +704,7 @@ pub enum PacketReadResult {
         orig_len: u32,
         /// Stored byte length on disk.
         stored_len: u32,
-        /// `true` when `stored_len < orig_len` due to metadata-first truncation or snaplen.
+        /// `true` when packet bytes on disk were truncated at the L4 header boundary by `PrivacyMode::MetadataFirst`.
         truncated_by_privacy: bool,
     },
     /// Backing PCAPNG segment was evicted by ring-buffer retention.
@@ -770,6 +771,10 @@ mod tests {
         assert_eq!(f.dst_port, 443);
         assert_eq!(f.start_ns, 1_000);
         assert_eq!(f.end_ns, 1_000);
+        assert_eq!(f.bytes_tx, 0);
+        assert_eq!(f.bytes_rx, 0);
+        assert_eq!(f.packet_count, 0);
+        assert_eq!(f.retransmits, 0);
         assert_eq!(f.process_id, None);
         assert_eq!(f.process_name, None);
         assert_eq!(f.attribution_source, None);
@@ -777,7 +782,24 @@ mod tests {
         assert_eq!(f.handshake_rtt_ms, None);
         assert_eq!(f.tcp_state, None);
         assert_eq!(f.dns_event_id, None);
+        assert_eq!(f.dns_confidence, None);
         assert_eq!(f.tls_sni, None);
+    }
+
+    #[test]
+    fn app_settings_json_round_trip_and_serde_defaults() {
+        let defaults = AppSettings::default();
+        let json = serde_json::to_string(&defaults).unwrap();
+        let round_trip: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, defaults);
+
+        let partial: AppSettings = serde_json::from_str(r#"{"max_packet_rows": 12345}"#).unwrap();
+        assert_eq!(partial.max_packet_rows, 12345);
+        assert_eq!(partial.privacy_mode, PrivacyMode::MetadataFirst);
+        assert_eq!(partial.pcap_segment_max_bytes, 50 * 1024 * 1024);
+        assert_eq!(partial.pcap_max_segments, 10);
+        assert_eq!(partial.in_ram_snaplen, 16_384);
+        assert!(!partial.record_socket_history);
     }
 
     #[test]
