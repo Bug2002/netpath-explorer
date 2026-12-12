@@ -1,0 +1,5 @@
+[env]
+NPCAP_SDK = { value = "C:\\Users\\Lab\\npcap-sdk", force = false }
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-L", "native=C:\\Users\\Lab\\npcap-sdk\\Lib\\x64"]

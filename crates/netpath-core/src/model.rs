@@ -1,0 +1,1129 @@
+//! Unified Stage 1 evidence models, configuration types, and core error definitions.
+//!
+//! Every observed network entity records its `source`, timestamp in nanoseconds,
+//! and `confidence` level, while unobserved fields remain `None` rather than
+//! fabricated defaults.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Unified error type returned by `netpath-core` subsystems.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    /// Underlying filesystem or pipe I/O failure.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// JSON encoding or decoding failure.
+    #[error("JSON serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    /// SQLite database or persistence failure.
+    #[error("Database error: {0}")]
+    Database(String),
+
+    /// Packet, PCAP/PCAPNG, or event parsing failure.
+    #[error("Parse error: {0}")]
+    Parse(String),
+
+    /// Invalid user configuration, retention limit, or BPF expression.
+    #[error("Invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    /// Imported PCAP/PCAPNG source file is missing, unreadable, or modified on disk.
+    #[error("Source PCAP missing or modified: {0}")]
+    SourceMissingOrModified(String),
+
+    /// Packet bytes were evicted by PCAPNG ring-buffer retention.
+    #[error("Raw bytes evicted by ring buffer retention: {0}")]
+    RawBytesEvicted(String),
+
+    /// External CLI tool (such as TShark) or optional telemetry source is unavailable.
+    #[error("External tool unavailable: {0}")]
+    ExternalToolUnavailable(String),
+
+    /// External CLI tool exceeded its execution timeout.
+    #[error("External tool timed out: {0}")]
+    ExternalToolTimeout(String),
+
+    /// Npcap or capture worker runtime error.
+    #[error("Capture error: {0}")]
+    Capture(String),
+
+    /// Named pipe authentication or handshake verification failure.
+    #[error("IPC authentication failed: {0}")]
+    AuthFailed(String),
+
+    /// Windows platform API failure.
+    #[error("Platform API error: {0}")]
+    Platform(String),
+}
+
+/// Confidence level assigned to an observed record or correlation link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    /// Directly observed from authoritative OS or packet evidence (e.g., exact 5-tuple + PID).
+    Exact,
+    /// Cross-verified across multiple sensors or tight temporal/process correlation.
+    Verified,
+    /// Heuristically linked without definitive process-level binding.
+    Estimated,
+    /// Evidence was unavailable or inconclusive; never fabricated.
+    #[default]
+    Unknown,
+}
+
+/// Packet traversal direction relative to the monitored host interfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Packet arriving on a local adapter.
+    Ingress,
+    /// Packet departing from a local adapter.
+    Egress,
+    /// Packet observed on loopback or between local host endpoints.
+    Loopback,
+    /// Direction could not be determined from available interface addresses.
+    #[default]
+    Unknown,
+}
+
+/// Privacy enforcement mode controlling on-disk packet truncation and URL redaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyMode {
+    /// Dissect full frames in RAM while truncating PCAPNG writes at L4 header end and redacting HTTP paths.
+    #[default]
+    MetadataFirst,
+    /// Retain full captured frame bytes in PCAPNG and persist HTTP request paths in SQLite.
+    FullPayload,
+}
+
+/// Active operating mode for a capture or inspection session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    /// Privileged multi-adapter Npcap packet capture (optionally paired with Sysmon).
+    LiveNpcap,
+    /// Offline batch import of an existing `.pcap` or `.pcapng` capture file.
+    PcapImport,
+    /// Unprivileged live socket/process/interface telemetry via Windows IP Helper APIs.
+    #[default]
+    SocketOnly,
+}
+
+/// Supported link-layer encapsulation types for packet dissection and PCAPNG writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkType {
+    /// IEEE 802.3 Ethernet (`DLT_EN10MB` = 1).
+    Ethernet,
+    /// BSD/Npcap Null loopback (`DLT_NULL` = 0, host-endian 4-byte AF header).
+    Null,
+    /// OpenBSD Loopback (`DLT_LOOP` = 108, network-endian 4-byte AF header).
+    Loop,
+    /// Raw IPv4/IPv6 without an L2 header (`DLT_RAW` = 12 / `LINKTYPE_RAW` = 101).
+    RawIp,
+    /// Any data-link type outside Stage 1's supported decoders.
+    #[default]
+    Unsupported,
+}
+
+impl LinkType {
+    /// Maps a libpcap/Npcap `DLT_*` or PCAPNG `LINKTYPE_*` integer code to [`LinkType`].
+    pub fn from_dlt(dlt: i32) -> Self {
+        match dlt {
+            0 => Self::Null,
+            1 => Self::Ethernet,
+            12 | 101 => Self::RawIp,
+            108 => Self::Loop,
+            _ => Self::Unsupported,
+        }
+    }
+
+    /// Returns `true` if Stage 1 can dissect frames using this link type.
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    /// Returns the canonical PCAPNG Interface Description Block link-type code, if supported.
+    pub fn to_pcapng_linktype(self) -> Option<u16> {
+        match self {
+            Self::Null => Some(0),
+            Self::Ethernet => Some(1),
+            Self::RawIp => Some(101),
+            Self::Loop => Some(108),
+            Self::Unsupported => None,
+        }
+    }
+}
+
+/// Metadata describing a discoverable Npcap capture interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterInfo {
+    /// System device identifier (e.g., `\Device\NPF_{...}` or `\Device\NPF_Loopback`).
+    pub id: String,
+    /// Human-friendly adapter name when available.
+    pub name: String,
+    /// Npcap device description string, if distinct from `name`.
+    pub description: Option<String>,
+    /// Mapped link-layer encapsulation type.
+    pub link_type: LinkType,
+    /// Raw DLT numeric code reported by libpcap/Npcap.
+    pub raw_link_type: i32,
+    /// Whether Stage 1 supports dissecting frames from this link type.
+    pub supported: bool,
+    /// Whether the interface is a loopback adapter.
+    pub is_loopback: bool,
+    /// Whether the adapter is reported as operationally up.
+    pub is_up: bool,
+    /// Adapter MAC address formatted as colon-separated hex, if known.
+    pub mac_address: Option<String>,
+    /// Configured IPv4/IPv6 addresses bound to this adapter.
+    pub ip_addresses: Vec<String>,
+}
+
+/// Per-adapter capture settings submitted when starting live capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterCaptureConfig {
+    /// Npcap device identifier (e.g., `\Device\NPF_{...}`).
+    pub id: String,
+    /// Human-friendly interface label preserved on flows and packets.
+    pub name: String,
+    /// Expected link-layer encapsulation type.
+    pub link_type: LinkType,
+    /// Optional per-adapter BPF filter expression.
+    pub bpf_filter: Option<String>,
+    /// Whether to open the adapter in promiscuous mode.
+    pub promiscuous: bool,
+}
+
+/// Live or final packet capture counters for a single adapter within a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterCaptureStats {
+    /// Npcap device identifier.
+    pub adapter_id: String,
+    /// Human-friendly adapter label.
+    pub adapter_name: String,
+    /// Link-layer encapsulation type used on this adapter.
+    pub link_type: LinkType,
+    /// Active BPF filter for this adapter, if any.
+    pub bpf_filter: Option<String>,
+    /// Frames received by Npcap (`ps_recv`).
+    pub packets_received: u64,
+    /// Frames dropped by the Npcap kernel buffer (`ps_drop`).
+    pub packets_dropped: u64,
+    /// Frames dropped by the network interface or driver (`ps_ifdrop`).
+    pub if_dropped: u64,
+    /// Total captured frame bytes observed from this adapter.
+    pub bytes_received: u64,
+    /// Last non-fatal capture or BPF error message for this adapter, if any.
+    pub last_error: Option<String>,
+}
+
+/// Top-level record representing a live, socket-only, or imported PCAP capture session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureSession {
+    /// Unique session identifier (UUID).
+    pub session_id: String,
+    /// Operating mode for this session.
+    pub mode: CaptureMode,
+    /// Per-adapter configurations and capture/drop statistics.
+    pub adapters: Vec<AdapterCaptureStats>,
+    /// Privacy mode active for this session.
+    pub privacy_mode: PrivacyMode,
+    /// Original file path for `CaptureMode::PcapImport` sessions.
+    pub source_file_path: Option<String>,
+    /// SHA-256 hex digest of the imported PCAP/PCAPNG file for tamper detection.
+    pub source_file_sha256: Option<String>,
+    /// Original byte length of the imported PCAP/PCAPNG file.
+    pub source_file_len: Option<u64>,
+    /// Session start timestamp in nanoseconds since Unix epoch.
+    pub started_at_ns: i64,
+    /// Session end timestamp in nanoseconds since Unix epoch, or `None` while active.
+    pub ended_at_ns: Option<i64>,
+}
+
+/// Single key-value attribute inside a decoded protocol layer node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerField {
+    /// Field name (e.g., `"Source IP"`, `"SNI"`, `"Flags"`).
+    pub name: String,
+    /// Human-readable formatted field value.
+    pub value: String,
+}
+
+/// Single protocol layer entry in a dissected packet's inspection tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolLayer {
+    /// Protocol layer name (e.g., `"Ethernet II"`, `"IPv4"`, `"TCP"`, `"TLS ClientHello"`).
+    pub layer_name: String,
+    /// One-line summary of the layer.
+    pub summary: String,
+    /// Inclusive-start, exclusive-end byte range `[start, end)` within the frame, if applicable.
+    pub byte_range: Option<(usize, usize)>,
+    /// Detailed decoded fields for this layer.
+    pub fields: Vec<LayerField>,
+}
+
+/// Structured L2–L7 dissection metadata produced for Packet Inspector rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DecodedLayers {
+    /// Decoded data-link layer protocol name, if present.
+    pub l2_protocol: Option<String>,
+    /// Decoded network layer protocol name, if present.
+    pub l3_protocol: Option<String>,
+    /// Decoded transport/control layer protocol name, if present.
+    pub l4_protocol: Option<String>,
+    /// Decoded application layer protocol name, if identified.
+    pub app_protocol: Option<String>,
+    /// Byte offset immediately following the L2 header.
+    pub l2_end_offset: usize,
+    /// Byte offset immediately following the L3 header.
+    pub l3_end_offset: usize,
+    /// Byte offset immediately following the L4 header (privacy disk truncation boundary).
+    pub l4_end_offset: usize,
+    /// Ordered protocol tree layers from L2 through L7.
+    pub layers: Vec<ProtocolLayer>,
+}
+
+/// Persisted metadata and lineage for a single captured or imported packet frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketRecord {
+    /// Unique packet identifier (UUID).
+    pub packet_id: String,
+    /// Owning capture session ID.
+    pub session_id: String,
+    /// Correlated flow ID, if packet belongs to an IP/transport flow.
+    pub flow_id: Option<String>,
+    /// Path to the PCAPNG ring-buffer segment or imported capture file containing this packet.
+    pub pcap_file: String,
+    /// 1-based packet index within `pcap_file` (aligned with TShark `frame.number`).
+    pub pcap_packet_index: u32,
+    /// `true` once the backing PCAPNG segment has been evicted by ring-buffer retention.
+    pub raw_evicted: bool,
+    /// Packet capture timestamp in nanoseconds since Unix epoch.
+    pub timestamp_ns: i64,
+    /// Interface label on which the frame was observed.
+    pub interface_name: String,
+    /// Determined packet direction relative to local adapters.
+    pub direction: Direction,
+    /// Source MAC address, if L2 Ethernet.
+    pub src_mac: Option<String>,
+    /// Destination MAC address, if L2 Ethernet.
+    pub dst_mac: Option<String>,
+    /// Source IP address, if L3 IPv4/IPv6.
+    pub src_ip: Option<String>,
+    /// Destination IP address, if L3 IPv4/IPv6.
+    pub dst_ip: Option<String>,
+    /// Source TCP/UDP port, if L4 TCP/UDP.
+    pub src_port: Option<u16>,
+    /// Destination TCP/UDP port, if L4 TCP/UDP.
+    pub dst_port: Option<u16>,
+    /// Transport/link protocol label (e.g., `"TCP"`, `"UDP"`, `"ICMP"`, `"ARP"`).
+    pub l4_protocol: String,
+    /// Identified application protocol (e.g., `"DNS"`, `"TLS"`, `"HTTP"`), if known.
+    pub app_protocol: Option<String>,
+    /// Original on-wire frame length in bytes.
+    pub orig_len: u32,
+    /// Frame length captured into RAM before disk privacy truncation.
+    pub captured_in_ram_len: u32,
+    /// Frame length persisted on disk (clamped to `l4_end_offset` in `MetadataFirst` mode).
+    pub stored_len: u32,
+    /// Raw TCP header flags bitmask, if TCP.
+    pub tcp_flags: Option<u16>,
+    /// TCP sequence number, if TCP.
+    pub seq_num: Option<u32>,
+    /// TCP acknowledgment number, if TCP.
+    pub ack_num: Option<u32>,
+    /// SHA-256 hex digest of the L7 payload observed in RAM, if non-empty.
+    pub payload_sha256: Option<String>,
+    /// Concise human-readable frame summary.
+    pub summary: String,
+    /// Evidence source identifier (e.g., `"npcap"`, `"pcap_import"`).
+    pub source: String,
+    /// Confidence in the packet metadata and attribution.
+    pub confidence: Confidence,
+}
+
+/// Interface-scoped bidirectional 5-tuple network flow record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowRecord {
+    /// Unique flow identifier (UUID).
+    pub flow_id: String,
+    /// Owning capture session ID.
+    pub session_id: String,
+    /// Interface label keeping inner virtual VPN/loopback flows distinct from outer physical flows.
+    pub interface_name: String,
+    /// Protocol name (`"TCP"`, `"UDP"`, `"ICMP"`, etc.).
+    pub protocol: String,
+    /// Initiator or canonical first endpoint IP address.
+    pub src_ip: String,
+    /// Responder or canonical second endpoint IP address.
+    pub dst_ip: String,
+    /// Initiator/first endpoint port (0 for portless protocols).
+    pub src_port: u16,
+    /// Responder/second endpoint port (0 for portless protocols).
+    pub dst_port: u16,
+    /// First packet timestamp in nanoseconds since Unix epoch.
+    pub start_ns: i64,
+    /// Most recent packet timestamp in nanoseconds since Unix epoch.
+    pub end_ns: i64,
+    /// Transmitted bytes from initiator (`src -> dst`) perspective.
+    pub bytes_tx: u64,
+    /// Received bytes from responder (`dst -> src`) perspective.
+    pub bytes_rx: u64,
+    /// Total packets observed in this flow.
+    pub packet_count: u64,
+    /// Detected TCP retransmission count.
+    pub retransmits: u64,
+    /// Measured TCP SYN to SYN-ACK handshake latency in milliseconds, if observed.
+    pub handshake_rtt_ms: Option<f64>,
+    /// Tracked TCP connection state (e.g., `"SYN_SENT"`, `"ESTABLISHED"`), or `None` when inapplicable/unknown.
+    pub tcp_state: Option<String>,
+    /// Owning Windows process ID, or `None` when attribution is unavailable.
+    pub process_id: Option<u32>,
+    /// Owning process executable name, or `None` when attribution is unavailable.
+    pub process_name: Option<String>,
+    /// Source used for process attribution (e.g., `"iphelper"`, `"sysmon"`), or `None` when unattributed.
+    pub attribution_source: Option<String>,
+    /// Confidence in process attribution (`Confidence::Unknown` when unattributed).
+    pub attribution_confidence: Confidence,
+    /// Linked DNS query/response event ID that resolved `dst_ip`, if matched.
+    pub dns_event_id: Option<String>,
+    /// Confidence of the DNS-to-flow correlation link, if linked.
+    pub dns_confidence: Option<Confidence>,
+    /// Extracted TLS SNI hostname observed on this flow, if any.
+    pub tls_sni: Option<String>,
+}
+
+impl FlowRecord {
+    /// Creates a new flow record with explicitly unattributed process metadata (`None` and `Confidence::Unknown`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_unattributed(
+        session_id: impl Into<String>,
+        interface_name: impl Into<String>,
+        protocol: impl Into<String>,
+        src_ip: impl Into<String>,
+        dst_ip: impl Into<String>,
+        src_port: u16,
+        dst_port: u16,
+        start_ns: i64,
+    ) -> Self {
+        Self {
+            flow_id: Uuid::new_v4().to_string(),
+            session_id: session_id.into(),
+            interface_name: interface_name.into(),
+            protocol: protocol.into(),
+            src_ip: src_ip.into(),
+            dst_ip: dst_ip.into(),
+            src_port,
+            dst_port,
+            start_ns,
+            end_ns: start_ns,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            packet_count: 0,
+            retransmits: 0,
+            handshake_rtt_ms: None,
+            tcp_state: None,
+            process_id: None,
+            process_name: None,
+            attribution_source: None,
+            attribution_confidence: Confidence::Unknown,
+            dns_event_id: None,
+            dns_confidence: None,
+            tls_sni: None,
+        }
+    }
+}
+
+/// Observed DNS query or response event with resolved answers and optional process link.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DnsEvent {
+    /// Unique DNS event identifier (UUID).
+    pub dns_id: String,
+    /// Owning capture session ID.
+    pub session_id: String,
+    /// Linked UDP/TCP DNS flow ID, if observed on the wire.
+    pub flow_id: Option<String>,
+    /// Event timestamp in nanoseconds since Unix epoch.
+    pub timestamp_ns: i64,
+    /// Queried DNS domain name.
+    pub query_name: String,
+    /// DNS record type (e.g., `"A"`, `"AAAA"`, `"CNAME"`, `"HTTPS"`).
+    pub query_type: String,
+    /// DNS response code (`0` = NOERROR, `3` = NXDOMAIN), if this event includes a response.
+    pub rcode: Option<u16>,
+    /// Resolved IP addresses or target strings returned in answer records.
+    pub answers: Vec<String>,
+    /// Query-to-response latency in milliseconds, if both query and response were seen.
+    pub latency_ms: Option<f64>,
+    /// Originating Windows PID if correlated via socket table or Sysmon Event 22.
+    pub process_id: Option<u32>,
+    /// Evidence source identifier (`"npcap"`, `"sysmon"`, `"pcap_import"`).
+    pub source: String,
+    /// Confidence in the parsed DNS metadata.
+    pub confidence: Confidence,
+}
+
+/// Extracted TLS handshake metadata associated with a flow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TlsSession {
+    /// Unique TLS session identifier (UUID).
+    pub tls_id: String,
+    /// Parent flow ID.
+    pub flow_id: String,
+    /// Handshake packet timestamp in nanoseconds since Unix epoch.
+    pub timestamp_ns: i64,
+    /// Server Name Indication hostname from ClientHello, if present.
+    pub sni: Option<String>,
+    /// Negotiated or advertised TLS version (e.g., `"TLS 1.3"`, `"TLS 1.2"`).
+    pub tls_version: Option<String>,
+    /// Negotiated cipher suite identifier or name from ServerHello, if observed.
+    pub cipher_suite: Option<String>,
+    /// Application-Layer Protocol Negotiation token (e.g., `"h2"`, `"http/1.1"`).
+    pub alpn: Option<String>,
+    /// Measured ClientHello-to-ServerHello delta in milliseconds, if both observed.
+    pub handshake_ms: Option<f64>,
+    /// Evidence source identifier (`"npcap"`, `"pcap_import"`).
+    pub source: String,
+    /// Confidence in the extracted TLS handshake details.
+    pub confidence: Confidence,
+}
+
+/// Cleartext HTTP/1.x request/response metadata record with privacy-aware `path` handling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    /// Unique HTTP request identifier (UUID).
+    pub http_id: String,
+    /// Parent flow ID.
+    pub flow_id: String,
+    /// Packet timestamp in nanoseconds since Unix epoch.
+    pub timestamp_ns: i64,
+    /// HTTP verb (e.g., `"GET"`, `"POST"`).
+    pub method: String,
+    /// Extracted `Host` header value, if present.
+    pub host: Option<String>,
+    /// Request target path/query; strictly `None` (`null`) in `PrivacyMode::MetadataFirst`.
+    pub path: Option<String>,
+    /// Observed HTTP response status code, if matched.
+    pub status_code: Option<u16>,
+    /// Evidence source identifier (`"npcap"`, `"pcap_import"`).
+    pub source: String,
+    /// Confidence in the extracted HTTP metadata.
+    pub confidence: Confidence,
+}
+
+/// Operating-system process metadata observed via Win32 APIs or Sysmon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessRecord {
+    /// Unique process record identifier (UUID).
+    pub record_id: String,
+    /// Owning capture session ID.
+    pub session_id: String,
+    /// Windows process ID.
+    pub pid: u32,
+    /// Parent process ID, if observable.
+    pub parent_pid: Option<u32>,
+    /// Full executable image path, or `None` when protected/access-denied.
+    pub exe_path: Option<String>,
+    /// Process image basename, if known.
+    pub name: Option<String>,
+    /// Owning Windows account name, if known.
+    pub username: Option<String>,
+    /// Timestamp when this process was first observed in the session (ns).
+    pub first_seen_ns: i64,
+    /// Timestamp when this process was last observed in the session (ns).
+    pub last_seen_ns: i64,
+    /// Evidence source identifier (`"iphelper"`, `"sysmon"`).
+    pub source: String,
+    /// Confidence in the process metadata.
+    pub confidence: Confidence,
+}
+
+/// Point-in-time OS socket entry returned by Windows IP Helper APIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketSnapshot {
+    /// Transport protocol (`"TCP"` or `"UDP"`).
+    pub protocol: String,
+    /// Bound local IP address.
+    pub local_ip: String,
+    /// Bound local port.
+    pub local_port: u16,
+    /// Connected remote IP address, or `None` for listening/unbound sockets.
+    pub remote_ip: Option<String>,
+    /// Connected remote port, or `None` for listening/unbound sockets.
+    pub remote_port: Option<u16>,
+    /// TCP MIB state (e.g., `"ESTABLISHED"`, `"LISTEN"`), or `None` for UDP.
+    pub state: Option<String>,
+    /// Owning process ID, if reported by IP Helper.
+    pub pid: Option<u32>,
+    /// Owning process image name, if accessible.
+    pub process_name: Option<String>,
+    /// Owning process executable path, if accessible.
+    pub exe_path: Option<String>,
+    /// Snapshot timestamp in nanoseconds since Unix epoch.
+    pub observed_at_ns: i64,
+    /// Evidence source identifier (`"iphelper"`).
+    pub source: String,
+    /// Confidence in the socket-to-process mapping.
+    pub confidence: Confidence,
+}
+
+/// Aggregate NIC counter sample collected via unprivileged `GetIfTable2`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterfaceThroughput {
+    /// Windows interface LUID.
+    pub interface_luid: u64,
+    /// Windows interface index (`IF_INDEX`).
+    pub interface_index: u32,
+    /// Friendly interface alias (e.g., `"Wi-Fi"`, `"Ethernet"`).
+    pub alias: String,
+    /// Interface adapter description, if reported.
+    pub description: Option<String>,
+    /// Operational status label (e.g., `"Up"`, `"Down"`).
+    pub oper_status: String,
+    /// Cumulative inbound octets (`InOctets`).
+    pub rx_bytes_total: u64,
+    /// Cumulative outbound octets (`OutOctets`).
+    pub tx_bytes_total: u64,
+    /// Computed inbound throughput in bytes/sec across consecutive polls, if available.
+    pub rx_bytes_per_sec: Option<f64>,
+    /// Computed outbound throughput in bytes/sec across consecutive polls, if available.
+    pub tx_bytes_per_sec: Option<f64>,
+    /// Sample timestamp in nanoseconds since Unix epoch.
+    pub observed_at_ns: i64,
+    /// Evidence source identifier (`"iphelper_if_table"`).
+    pub source: String,
+    /// Confidence in the interface counter reading.
+    pub confidence: Confidence,
+}
+
+/// Append-only audit entry recording control, privacy, import, and retention actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    /// Unique audit entry identifier (UUID).
+    pub audit_id: String,
+    /// Action timestamp in nanoseconds since Unix epoch.
+    pub timestamp_ns: i64,
+    /// Windows user account executing the action.
+    pub os_user: String,
+    /// Machine-readable action name (e.g., `"start_capture"`, `"toggle_privacy"`, `"evict_segment"`).
+    pub action: String,
+    /// Structured JSON metadata explaining parameters or affected records.
+    pub details_json: serde_json::Value,
+}
+
+/// Aggregate sensor health, privilege status, and capture drop telemetry for the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorHealth {
+    /// Current operating mode (`live_npcap`, `pcap_import`, or `socket_only`).
+    pub capture_mode: CaptureMode,
+    /// Whether the host process or active capture worker has Administrator privileges.
+    pub is_elevated: bool,
+    /// Human-readable Npcap capture status.
+    pub npcap_status: String,
+    /// Human-readable IP Helper poller status.
+    pub ip_helper_status: String,
+    /// Honest Sysmon access status (e.g., `"Active"` or `"Unavailable — requires Administrator"`).
+    pub sysmon_status: String,
+    /// Whether `tshark.exe` was located on the system.
+    pub tshark_available: bool,
+    /// Resolved path to `tshark.exe`, if available.
+    pub tshark_path: Option<String>,
+    /// Current bytes occupied by retained PCAPNG ring-buffer segments on disk.
+    pub ring_buffer_bytes_used: u64,
+    /// Configured maximum PCAPNG ring-buffer size in bytes.
+    pub ring_buffer_bytes_cap: u64,
+    /// Number of PCAPNG segments currently retained on disk.
+    pub ring_buffer_segments: u32,
+    /// Total packets received across active/recent Npcap adapters.
+    pub packets_received_total: u64,
+    /// Total packets dropped by Npcap kernel buffers (`ps_drop`).
+    pub packets_dropped_total: u64,
+    /// Total packets dropped by interface drivers (`ps_ifdrop`).
+    pub if_dropped_total: u64,
+    /// Total packets dropped by bounded internal IPC/processing queues.
+    pub channel_dropped_total: u64,
+    /// Per-adapter capture statistics.
+    pub adapters: Vec<AdapterCaptureStats>,
+}
+
+/// User-configurable capture, privacy, and bounded retention settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    /// Privacy mode governing disk truncation and HTTP URL redaction.
+    pub privacy_mode: PrivacyMode,
+    /// Maximum byte size per PCAPNG ring-buffer segment before rotation.
+    pub pcap_segment_max_bytes: u64,
+    /// Maximum number of PCAPNG ring-buffer segments retained across sessions.
+    pub pcap_max_segments: u32,
+    /// Maximum packet metadata rows retained in SQLite before pruning oldest packets.
+    pub max_packet_rows: u64,
+    /// Snaplen used in RAM during live capture so full TLS 1.3 PQ ClientHellos are dissected.
+    pub in_ram_snaplen: u32,
+    /// Whether unprivileged `SocketOnly` mode persists periodic socket snapshots to SQLite.
+    pub record_socket_history: bool,
+    /// Optional global BPF filter applied when adapters omit a per-adapter filter.
+    pub global_bpf_filter: Option<String>,
+    /// Saved adapter selection and per-adapter BPF/promiscuous preferences.
+    pub selected_adapters: Vec<AdapterCaptureConfig>,
+    /// Optional user-specified path to `tshark.exe`.
+    pub tshark_path_override: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            privacy_mode: PrivacyMode::MetadataFirst,
+            pcap_segment_max_bytes: 50 * 1024 * 1024,
+            pcap_max_segments: 10,
+            max_packet_rows: 250_000,
+            in_ram_snaplen: 16_384,
+            record_socket_history: false,
+            global_bpf_filter: None,
+            selected_adapters: Vec::new(),
+            tshark_path_override: None,
+        }
+    }
+}
+
+/// Outcome of reading raw stored bytes for a packet from disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PacketReadResult {
+    /// Frame bytes were read cleanly from the PCAPNG segment or verified imported capture.
+    Available {
+        /// Stored frame bytes (truncated to L4 header in `MetadataFirst` mode).
+        bytes: Vec<u8>,
+        /// Original wire frame length.
+        orig_len: u32,
+        /// Stored byte length on disk.
+        stored_len: u32,
+        /// `true` when `stored_len < orig_len` due to metadata-first truncation or snaplen.
+        truncated_by_privacy: bool,
+    },
+    /// Backing PCAPNG segment was evicted by ring-buffer retention.
+    Evicted,
+    /// Imported source file is missing or failed SHA-256 / byte-length verification.
+    SourceMissingOrModified,
+}
+
+/// Complete forensic drill-down payload returned for the Evidence Microscope drawer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowEvidence {
+    /// Target bidirectional flow summary.
+    pub flow: FlowRecord,
+    /// Linked owning process record, if observed.
+    pub process: Option<ProcessRecord>,
+    /// Linked parent process record, if observable.
+    pub parent_process: Option<ProcessRecord>,
+    /// Linked DNS queries/responses correlated with this flow.
+    pub dns_events: Vec<DnsEvent>,
+    /// Extracted TLS handshake sessions observed on this flow.
+    pub tls_sessions: Vec<TlsSession>,
+    /// Extracted HTTP requests observed on this flow (`path` redacted in `MetadataFirst`).
+    pub http_requests: Vec<HttpRequest>,
+    /// Number of packet records currently stored in SQLite for this flow.
+    pub packet_count_stored: u64,
+    /// Explicit explanations for any unobserved or missing evidence fields.
+    pub missing_evidence_notes: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_enforce_metadata_first_privacy() {
+        let s = AppSettings::default();
+        assert_eq!(s.privacy_mode, PrivacyMode::MetadataFirst);
+        assert_eq!(s.pcap_segment_max_bytes, 50 * 1024 * 1024);
+        assert_eq!(s.pcap_max_segments, 10);
+        assert_eq!(s.max_packet_rows, 250_000);
+        assert!(s.in_ram_snaplen >= 16_384);
+        assert!(!s.record_socket_history);
+    }
+
+    #[test]
+    fn flow_unknown_attribution_defaults_to_none_and_unknown() {
+        let f = FlowRecord::new_unattributed(
+            "sess-1",
+            "Wi-Fi",
+            "TCP",
+            "10.0.0.2",
+            "1.1.1.1",
+            50000,
+            443,
+            1_000,
+        );
+        assert!(!f.flow_id.is_empty());
+        assert_eq!(f.session_id, "sess-1");
+        assert_eq!(f.interface_name, "Wi-Fi");
+        assert_eq!(f.protocol, "TCP");
+        assert_eq!(f.src_ip, "10.0.0.2");
+        assert_eq!(f.dst_ip, "1.1.1.1");
+        assert_eq!(f.src_port, 50000);
+        assert_eq!(f.dst_port, 443);
+        assert_eq!(f.start_ns, 1_000);
+        assert_eq!(f.end_ns, 1_000);
+        assert_eq!(f.process_id, None);
+        assert_eq!(f.process_name, None);
+        assert_eq!(f.attribution_source, None);
+        assert_eq!(f.attribution_confidence, Confidence::Unknown);
+        assert_eq!(f.handshake_rtt_ms, None);
+        assert_eq!(f.tcp_state, None);
+        assert_eq!(f.dns_event_id, None);
+        assert_eq!(f.tls_sni, None);
+    }
+
+    #[test]
+    fn round_trip_json_preserves_unknown_confidence_and_nullable_fields() {
+        assert_eq!(
+            serde_json::to_string(&Confidence::Unknown).unwrap(),
+            "\"unknown\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Direction::Unknown).unwrap(),
+            "\"unknown\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PrivacyMode::MetadataFirst).unwrap(),
+            "\"metadata_first\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CaptureMode::SocketOnly).unwrap(),
+            "\"socket_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LinkType::RawIp).unwrap(),
+            "\"raw_ip\""
+        );
+
+        let flow = FlowRecord::new_unattributed(
+            "sess-rt",
+            "Tailscale",
+            "UDP",
+            "100.64.0.1",
+            "8.8.8.8",
+            53124,
+            53,
+            42_000,
+        );
+        let flow_value = serde_json::to_value(&flow).unwrap();
+        assert_eq!(flow_value["attribution_confidence"], "unknown");
+        assert!(flow_value["process_id"].is_null());
+        assert!(flow_value["process_name"].is_null());
+        assert!(flow_value["attribution_source"].is_null());
+        assert!(flow_value["handshake_rtt_ms"].is_null());
+        assert!(flow_value["dns_event_id"].is_null());
+        assert!(flow_value["tls_sni"].is_null());
+
+        let flow_round_trip: FlowRecord = serde_json::from_value(flow_value).unwrap();
+        assert_eq!(flow_round_trip, flow);
+
+        let evidence = FlowEvidence {
+            flow: flow.clone(),
+            process: None,
+            parent_process: None,
+            dns_events: vec![DnsEvent {
+                dns_id: "dns-1".to_string(),
+                session_id: "sess-rt".to_string(),
+                flow_id: Some(flow.flow_id.clone()),
+                timestamp_ns: 42_000,
+                query_name: "dns.google".to_string(),
+                query_type: "A".to_string(),
+                rcode: Some(0),
+                answers: vec!["8.8.8.8".to_string()],
+                latency_ms: None,
+                process_id: None,
+                source: "npcap".to_string(),
+                confidence: Confidence::Estimated,
+            }],
+            tls_sessions: vec![],
+            http_requests: vec![HttpRequest {
+                http_id: "http-1".to_string(),
+                flow_id: flow.flow_id.clone(),
+                timestamp_ns: 43_000,
+                method: "GET".to_string(),
+                host: Some("example.com".to_string()),
+                path: None,
+                status_code: None,
+                source: "npcap".to_string(),
+                confidence: Confidence::Exact,
+            }],
+            packet_count_stored: 1,
+            missing_evidence_notes: vec!["PID unknown".to_string()],
+        };
+        let ev_json = serde_json::to_string(&evidence).unwrap();
+        let ev_back: FlowEvidence = serde_json::from_str(&ev_json).unwrap();
+        assert_eq!(ev_back, evidence);
+
+        let read_evicted = PacketReadResult::Evicted;
+        let read_evicted_json = serde_json::to_string(&read_evicted).unwrap();
+        assert_eq!(read_evicted_json, "{\"status\":\"evicted\"}");
+        let read_evicted_back: PacketReadResult =
+            serde_json::from_str(&read_evicted_json).unwrap();
+        assert_eq!(read_evicted_back, PacketReadResult::Evicted);
+
+        let read_avail = PacketReadResult::Available {
+            bytes: vec![0x45, 0x00],
+            orig_len: 128,
+            stored_len: 54,
+            truncated_by_privacy: true,
+        };
+        let read_avail_back: PacketReadResult =
+            serde_json::from_str(&serde_json::to_string(&read_avail).unwrap()).unwrap();
+        assert_eq!(read_avail_back, read_avail);
+    }
+
+    #[test]
+    fn link_type_dlt_mapping_distinguishes_supported_and_unsupported_dlts() {
+        assert_eq!(LinkType::from_dlt(1), LinkType::Ethernet);
+        assert_eq!(LinkType::from_dlt(0), LinkType::Null);
+        assert_eq!(LinkType::from_dlt(108), LinkType::Loop);
+        assert_eq!(LinkType::from_dlt(101), LinkType::RawIp);
+        assert_eq!(LinkType::from_dlt(12), LinkType::RawIp);
+        assert_eq!(LinkType::from_dlt(105), LinkType::Unsupported);
+
+        assert!(LinkType::Ethernet.is_supported());
+        assert!(LinkType::Null.is_supported());
+        assert!(LinkType::Loop.is_supported());
+        assert!(LinkType::RawIp.is_supported());
+        assert!(!LinkType::Unsupported.is_supported());
+
+        assert_eq!(LinkType::Ethernet.to_pcapng_linktype(), Some(1));
+        assert_eq!(LinkType::Null.to_pcapng_linktype(), Some(0));
+        assert_eq!(LinkType::Loop.to_pcapng_linktype(), Some(108));
+        assert_eq!(LinkType::RawIp.to_pcapng_linktype(), Some(101));
+        assert_eq!(LinkType::Unsupported.to_pcapng_linktype(), None);
+    }
+
+    #[test]
+    fn remaining_stage1_entities_round_trip_json_and_error_display() {
+        let adapter_info = AdapterInfo {
+            id: r"\Device\NPF_{1234}".to_string(),
+            name: "Wi-Fi".to_string(),
+            description: Some("Intel Wi-Fi 6".to_string()),
+            link_type: LinkType::Ethernet,
+            raw_link_type: 1,
+            supported: true,
+            is_loopback: false,
+            is_up: true,
+            mac_address: Some("aa:bb:cc:dd:ee:ff".to_string()),
+            ip_addresses: vec!["192.168.1.10".to_string()],
+        };
+        let adapter_info_back: AdapterInfo =
+            serde_json::from_str(&serde_json::to_string(&adapter_info).unwrap()).unwrap();
+        assert_eq!(adapter_info_back, adapter_info);
+
+        let adapter_cfg = AdapterCaptureConfig {
+            id: adapter_info.id.clone(),
+            name: adapter_info.name.clone(),
+            link_type: LinkType::Ethernet,
+            bpf_filter: Some("tcp port 443".to_string()),
+            promiscuous: true,
+        };
+        let adapter_cfg_back: AdapterCaptureConfig =
+            serde_json::from_str(&serde_json::to_string(&adapter_cfg).unwrap()).unwrap();
+        assert_eq!(adapter_cfg_back, adapter_cfg);
+
+        let stats = AdapterCaptureStats {
+            adapter_id: adapter_cfg.id.clone(),
+            adapter_name: adapter_cfg.name.clone(),
+            link_type: LinkType::Ethernet,
+            bpf_filter: adapter_cfg.bpf_filter.clone(),
+            packets_received: 100,
+            packets_dropped: 2,
+            if_dropped: 0,
+            bytes_received: 65_536,
+            last_error: None,
+        };
+
+        let session = CaptureSession {
+            session_id: "sess-1".to_string(),
+            mode: CaptureMode::LiveNpcap,
+            adapters: vec![stats.clone()],
+            privacy_mode: PrivacyMode::MetadataFirst,
+            source_file_path: None,
+            source_file_sha256: None,
+            source_file_len: None,
+            started_at_ns: 1_000_000,
+            ended_at_ns: None,
+        };
+        let session_back: CaptureSession =
+            serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
+        assert_eq!(session_back, session);
+
+        let layers = DecodedLayers {
+            l2_protocol: Some("Ethernet II".to_string()),
+            l3_protocol: Some("IPv4".to_string()),
+            l4_protocol: Some("TCP".to_string()),
+            app_protocol: Some("TLS".to_string()),
+            l2_end_offset: 14,
+            l3_end_offset: 34,
+            l4_end_offset: 54,
+            layers: vec![ProtocolLayer {
+                layer_name: "Ethernet II".to_string(),
+                summary: "Src aa:bb -> Dst 11:22".to_string(),
+                byte_range: Some((0, 14)),
+                fields: vec![LayerField {
+                    name: "EtherType".to_string(),
+                    value: "0x0800".to_string(),
+                }],
+            }],
+        };
+        let layers_back: DecodedLayers =
+            serde_json::from_str(&serde_json::to_string(&layers).unwrap()).unwrap();
+        assert_eq!(layers_back, layers);
+
+        let packet = PacketRecord {
+            packet_id: "pkt-1".to_string(),
+            session_id: "sess-1".to_string(),
+            flow_id: Some("flow-1".to_string()),
+            pcap_file: "seg_0001.pcapng".to_string(),
+            pcap_packet_index: 1,
+            raw_evicted: false,
+            timestamp_ns: 1_000_100,
+            interface_name: "Wi-Fi".to_string(),
+            direction: Direction::Egress,
+            src_mac: Some("aa:bb:cc:dd:ee:ff".to_string()),
+            dst_mac: Some("11:22:33:44:55:66".to_string()),
+            src_ip: Some("192.168.1.10".to_string()),
+            dst_ip: Some("1.1.1.1".to_string()),
+            src_port: Some(50000),
+            dst_port: Some(443),
+            l4_protocol: "TCP".to_string(),
+            app_protocol: Some("TLS".to_string()),
+            orig_len: 512,
+            captured_in_ram_len: 512,
+            stored_len: 54,
+            tcp_flags: Some(0x02),
+            seq_num: Some(100),
+            ack_num: None,
+            payload_sha256: Some("deadbeef".to_string()),
+            summary: "TCP 50000 -> 443 [SYN]".to_string(),
+            source: "npcap".to_string(),
+            confidence: Confidence::Exact,
+        };
+        let packet_back: PacketRecord =
+            serde_json::from_str(&serde_json::to_string(&packet).unwrap()).unwrap();
+        assert_eq!(packet_back, packet);
+
+        let tls = TlsSession {
+            tls_id: "tls-1".to_string(),
+            flow_id: "flow-1".to_string(),
+            timestamp_ns: 1_000_200,
+            sni: Some("example.org".to_string()),
+            tls_version: Some("TLS 1.3".to_string()),
+            cipher_suite: Some("TLS_AES_128_GCM_SHA256".to_string()),
+            alpn: Some("h2".to_string()),
+            handshake_ms: Some(12.5),
+            source: "npcap".to_string(),
+            confidence: Confidence::Exact,
+        };
+        let tls_back: TlsSession =
+            serde_json::from_str(&serde_json::to_string(&tls).unwrap()).unwrap();
+        assert_eq!(tls_back, tls);
+
+        let proc_rec = ProcessRecord {
+            record_id: "proc-1".to_string(),
+            session_id: "sess-1".to_string(),
+            pid: 4242,
+            parent_pid: Some(1000),
+            exe_path: None,
+            name: Some("curl.exe".to_string()),
+            username: None,
+            first_seen_ns: 1_000_000,
+            last_seen_ns: 1_000_500,
+            source: "iphelper".to_string(),
+            confidence: Confidence::Verified,
+        };
+        let proc_back: ProcessRecord =
+            serde_json::from_str(&serde_json::to_string(&proc_rec).unwrap()).unwrap();
+        assert_eq!(proc_back, proc_rec);
+
+        let socket = SocketSnapshot {
+            protocol: "TCP".to_string(),
+            local_ip: "192.168.1.10".to_string(),
+            local_port: 50000,
+            remote_ip: Some("1.1.1.1".to_string()),
+            remote_port: Some(443),
+            state: Some("ESTABLISHED".to_string()),
+            pid: Some(4242),
+            process_name: Some("curl.exe".to_string()),
+            exe_path: None,
+            observed_at_ns: 1_000_300,
+            source: "iphelper".to_string(),
+            confidence: Confidence::Exact,
+        };
+        let socket_back: SocketSnapshot =
+            serde_json::from_str(&serde_json::to_string(&socket).unwrap()).unwrap();
+        assert_eq!(socket_back, socket);
+
+        let if_tp = InterfaceThroughput {
+            interface_luid: 123456,
+            interface_index: 7,
+            alias: "Wi-Fi".to_string(),
+            description: Some("Intel Wi-Fi 6".to_string()),
+            oper_status: "Up".to_string(),
+            rx_bytes_total: 10_000,
+            tx_bytes_total: 5_000,
+            rx_bytes_per_sec: Some(1024.0),
+            tx_bytes_per_sec: Some(512.0),
+            observed_at_ns: 1_000_400,
+            source: "iphelper_if_table".to_string(),
+            confidence: Confidence::Exact,
+        };
+        let if_tp_back: InterfaceThroughput =
+            serde_json::from_str(&serde_json::to_string(&if_tp).unwrap()).unwrap();
+        assert_eq!(if_tp_back, if_tp);
+
+        let audit = AuditLogEntry {
+            audit_id: "aud-1".to_string(),
+            timestamp_ns: 1_000_500,
+            os_user: "Lab".to_string(),
+            action: "start_capture".to_string(),
+            details_json: serde_json::json!({ "adapters": ["Wi-Fi"] }),
+        };
+        let audit_back: AuditLogEntry =
+            serde_json::from_str(&serde_json::to_string(&audit).unwrap()).unwrap();
+        assert_eq!(audit_back, audit);
+
+        let health = SensorHealth {
+            capture_mode: CaptureMode::SocketOnly,
+            is_elevated: false,
+            npcap_status: "Idle".to_string(),
+            ip_helper_status: "Active".to_string(),
+            sysmon_status: "Unavailable — requires Administrator".to_string(),
+            tshark_available: true,
+            tshark_path: Some(r"C:\Program Files\Wireshark\tshark.exe".to_string()),
+            ring_buffer_bytes_used: 0,
+            ring_buffer_bytes_cap: 500 * 1024 * 1024,
+            ring_buffer_segments: 0,
+            packets_received_total: 100,
+            packets_dropped_total: 2,
+            if_dropped_total: 0,
+            channel_dropped_total: 0,
+            adapters: vec![stats],
+        };
+        let health_back: SensorHealth =
+            serde_json::from_str(&serde_json::to_string(&health).unwrap()).unwrap();
+        assert_eq!(health_back, health);
+
+        let missing_res = PacketReadResult::SourceMissingOrModified;
+        assert_eq!(
+            serde_json::to_string(&missing_res).unwrap(),
+            "{\"status\":\"source_missing_or_modified\"}"
+        );
+
+        let err = CoreError::SourceMissingOrModified("sample.pcapng".to_string());
+        assert_eq!(
+            err.to_string(),
+            "Source PCAP missing or modified: sample.pcapng"
+        );
+    }
+}
