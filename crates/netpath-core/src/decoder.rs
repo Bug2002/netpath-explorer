@@ -90,7 +90,7 @@ pub struct DissectedFrame {
     pub ack_num: Option<u32>,
     /// Byte offset where L7 payload begins (`<= raw.len()`).
     pub payload_offset: usize,
-    /// Lowercase hex SHA-256 digest of `raw[payload_offset..]` when `payload_offset < raw.len()`.
+    /// Lowercase hex SHA-256 digest of the bounded L4/L7 payload when non-empty (excluding L2 padding).
     pub payload_sha256: Option<String>,
     /// Concise human-readable summary line for the frame table.
     pub summary: String,
@@ -161,10 +161,17 @@ pub fn dissect_frame(
     } else {
         raw.len()
     };
+    let payload_end = if state.has_payload_boundary {
+        l4_end_offset
+            .saturating_add(state.l7_payload_len)
+            .min(raw.len())
+    } else {
+        raw.len()
+    };
 
-    let payload_sha256 = if payload_offset < raw.len() {
+    let payload_sha256 = if payload_offset < payload_end {
         let mut hasher = Sha256::new();
-        hasher.update(&raw[payload_offset..]);
+        hasher.update(&raw[payload_offset..payload_end]);
         Some(hex::encode(hasher.finalize()))
     } else {
         None
@@ -221,6 +228,7 @@ struct DissectState {
     seq_num: Option<u32>,
     ack_num: Option<u32>,
     has_payload_boundary: bool,
+    l7_payload_len: usize,
     summary: String,
     layers: DecodedLayers,
     dns: Option<ParsedDns>,
@@ -243,6 +251,7 @@ impl DissectState {
             seq_num: None,
             ack_num: None,
             has_payload_boundary: false,
+            l7_payload_len: 0,
             summary: String::new(),
             layers: DecodedLayers::default(),
             dns: None,
@@ -281,7 +290,7 @@ fn decode_loopback_prefix(link_type: LinkType, raw: &[u8], state: &mut DissectSt
 
     let af_label = match af {
         2 => "AF_INET (IPv4)",
-        10 | 23 | 24 | 30 => "AF_INET6 (IPv6)",
+        10 | 23 | 24 | 28 | 30 => "AF_INET6 (IPv6)",
         _ => "Unknown AF",
     };
     state.layers.layers.push(ProtocolLayer {
@@ -294,7 +303,7 @@ fn decode_loopback_prefix(link_type: LinkType, raw: &[u8], state: &mut DissectSt
         }],
     });
 
-    if !matches!(af, 2 | 10 | 23 | 24 | 30) {
+    if !matches!(af, 2 | 10 | 23 | 24 | 28 | 30) {
         state.l4_protocol = format!("DLT_AF({af})");
         state.summary = format!("{label} family {af}");
         return;
@@ -373,6 +382,7 @@ fn decode_from_lax_sliced(
 
     let mut is_arp = false;
     let mut ip_proto_num: Option<IpNumber> = None;
+    let mut ip_payload_len = 0usize;
 
     match &sliced.net {
         Some(LaxNetSlice::Ipv4(ipv4)) => {
@@ -392,6 +402,7 @@ fn decode_from_lax_sliced(
             state.layers.l3_end_offset = l3_end;
             state.layers.l4_end_offset = l3_end;
             ip_proto_num = Some(ipv4.payload_ip_number());
+            ip_payload_len = ipv4.payload().payload.len();
 
             state.layers.layers.push(ProtocolLayer {
                 layer_name: "IPv4".to_string(),
@@ -439,6 +450,7 @@ fn decode_from_lax_sliced(
             state.layers.l3_end_offset = l3_end;
             state.layers.l4_end_offset = l3_end;
             ip_proto_num = Some(ipv6.payload().ip_number);
+            ip_payload_len = ipv6.payload().payload.len();
 
             let mut fields = vec![
                 LayerField {
@@ -553,7 +565,9 @@ fn decode_from_lax_sliced(
             state.layers.l4_protocol = Some("TCP".to_string());
             state.layers.l4_end_offset = l4_end;
             state.has_payload_boundary = true;
-            l7_payload = Some(tcp.payload());
+            let payload = tcp.payload();
+            state.l7_payload_len = payload.len();
+            l7_payload = Some(payload);
 
             let flags_str = format_tcp_flags(flags);
             state.layers.layers.push(ProtocolLayer {
@@ -603,7 +617,9 @@ fn decode_from_lax_sliced(
             state.layers.l4_protocol = Some("UDP".to_string());
             state.layers.l4_end_offset = l4_end;
             state.has_payload_boundary = true;
-            l7_payload = Some(udp.payload());
+            let payload = udp.payload();
+            state.l7_payload_len = payload.len();
+            l7_payload = Some(payload);
 
             state.layers.layers.push(ProtocolLayer {
                 layer_name: "UDP".to_string(),
@@ -632,6 +648,7 @@ fn decode_from_lax_sliced(
         }
         Some(TransportSlice::Icmpv4(icmp)) => {
             let l4_end = (offset + icmp.header_len()).min(raw.len());
+            state.l7_payload_len = icmp.payload().len();
             record_icmp_layer(
                 state,
                 "ICMP",
@@ -642,6 +659,7 @@ fn decode_from_lax_sliced(
         }
         Some(TransportSlice::Icmpv6(icmp)) => {
             let l4_end = (offset + icmp.header_len()).min(raw.len());
+            state.l7_payload_len = icmp.payload().len();
             record_icmp_layer(
                 state,
                 "ICMPv6",
@@ -651,11 +669,35 @@ fn decode_from_lax_sliced(
             );
         }
         Some(TransportSlice::Igmp(igmp)) => {
-            let l4_end = (offset + igmp.slice().len().min(8)).min(raw.len());
+            let l4_end = (offset + igmp.header_len()).min(raw.len());
             state.l4_protocol = "IGMP".to_string();
             state.layers.l4_protocol = Some("IGMP".to_string());
             state.layers.l4_end_offset = l4_end;
             state.has_payload_boundary = true;
+            state.l7_payload_len = igmp.payload().len();
+            state.layers.layers.push(ProtocolLayer {
+                layer_name: "IGMP".to_string(),
+                summary: format!(
+                    "Type=0x{:02x} Code={}",
+                    igmp.type_u8(),
+                    igmp.max_resp_code_or_reserved()
+                ),
+                byte_range: Some((offset, l4_end)),
+                fields: vec![
+                    LayerField {
+                        name: "Type".to_string(),
+                        value: format!("0x{:02x}", igmp.type_u8()),
+                    },
+                    LayerField {
+                        name: "Max Resp / Reserved".to_string(),
+                        value: igmp.max_resp_code_or_reserved().to_string(),
+                    },
+                    LayerField {
+                        name: "Header Length".to_string(),
+                        value: format!("{} bytes", igmp.header_len()),
+                    },
+                ],
+            });
         }
         None => {
             if let Some(proto) = ip_proto_num {
@@ -664,6 +706,7 @@ fn decode_from_lax_sliced(
             }
             if sliced.stop_err.is_none() {
                 state.has_payload_boundary = true;
+                state.l7_payload_len = ip_payload_len;
             }
         }
     }
@@ -677,8 +720,9 @@ fn decode_from_lax_sliced(
 
 fn decode_l7(payload: &[u8], state: &mut DissectState, raw_len: usize) {
     let payload_start = state.layers.l4_end_offset;
-    let payload_range = if payload_start < raw_len {
-        Some((payload_start, raw_len))
+    let payload_end = payload_start.saturating_add(payload.len()).min(raw_len);
+    let payload_range = if payload_start < payload_end {
+        Some((payload_start, payload_end))
     } else {
         None
     };
@@ -1914,7 +1958,7 @@ mod tests {
             b.write(&mut v, &[]).unwrap();
             v
         };
-        for af_v6 in [23u32, 24u32, 10u32, 30u32] {
+        for af_v6 in [23u32, 24u32, 28u32, 10u32, 30u32] {
             let mut dlt_null_v6 = Vec::from(af_v6.to_ne_bytes());
             dlt_null_v6.extend_from_slice(&ip6_tcp);
             let f_v6 = dissect_frame(LinkType::Null, &dlt_null_v6, &[], &[]);
@@ -2009,5 +2053,119 @@ mod tests {
             let f_raw_tiny = dissect_frame(LinkType::RawIp, tiny, &[], &[]);
             assert!(f_raw_tiny.l4_end_offset <= tiny.len());
         }
+    }
+
+    #[test]
+    fn padded_ethernet_tcp_syn_yields_no_payload_hash_and_excludes_l2_padding() {
+        // 14B Ethernet + 20B IPv4 + 20B TCP SYN = 54 bytes, padded to 60 bytes on wire.
+        let builder = PacketBuilder::ethernet2(
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x02],
+        )
+        .ipv4([10, 0, 0, 2], [1, 1, 1, 1], 64)
+        .tcp(50000, 443, 100, 65535)
+        .syn();
+        let mut syn_raw = Vec::with_capacity(60);
+        builder.write(&mut syn_raw, &[]).unwrap();
+        assert_eq!(syn_raw.len(), 54);
+        syn_raw.resize(60, 0x00);
+
+        let syn_frame = dissect_frame(LinkType::Ethernet, &syn_raw, &[], &[]);
+        assert_eq!(syn_frame.l4_protocol, "TCP");
+        assert_eq!(syn_frame.l4_end_offset, 54);
+        assert_eq!(syn_frame.payload_offset, 54);
+        assert_eq!(syn_frame.payload_sha256, None);
+
+        // 14B Eth + 20B IPv4 + 8B UDP + 17B DNS query = 59 bytes, padded to 60 bytes on wire.
+        // Verify L7 byte_range and payload_sha256 exclude the trailing Ethernet pad byte.
+        let mut root_dns = Vec::new();
+        root_dns.extend_from_slice(&0x4321u16.to_be_bytes());
+        root_dns.extend_from_slice(&0x0100u16.to_be_bytes());
+        root_dns.extend_from_slice(&1u16.to_be_bytes());
+        root_dns.extend_from_slice(&0u16.to_be_bytes());
+        root_dns.extend_from_slice(&0u16.to_be_bytes());
+        root_dns.extend_from_slice(&0u16.to_be_bytes());
+        root_dns.push(0); // root "."
+        root_dns.extend_from_slice(&1u16.to_be_bytes());
+        root_dns.extend_from_slice(&1u16.to_be_bytes());
+        assert_eq!(root_dns.len(), 17);
+
+        let mut padded_dns_raw =
+            build_eth_ipv4_udp([10, 0, 0, 2], [8, 8, 8, 8], 54000, 53, &root_dns);
+        assert_eq!(padded_dns_raw.len(), 59);
+        padded_dns_raw.push(0x00); // 1 byte Ethernet trailing padding -> 60 bytes
+        let dns_frame = dissect_frame(LinkType::Ethernet, &padded_dns_raw, &[], &[]);
+        assert_eq!(dns_frame.app_protocol.as_deref(), Some("DNS"));
+        assert_eq!(dns_frame.l4_end_offset, 42);
+        let dns_layer = dns_frame
+            .layers
+            .layers
+            .iter()
+            .find(|l| l.layer_name == "DNS")
+            .expect("expected DNS layer");
+        assert_eq!(dns_layer.byte_range, Some((42, 59)));
+
+        let mut expected_hasher = Sha256::new();
+        expected_hasher.update(&root_dns);
+        assert_eq!(
+            dns_frame.payload_sha256.as_deref(),
+            Some(hex::encode(expected_hasher.finalize()).as_str())
+        );
+    }
+
+    #[test]
+    fn truncated_large_tls13_client_hello_mid_extension_clamps_without_panicking() {
+        let big_pq_extension = vec![0xab; 640];
+        let sni_host = b"pq.example.org";
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&((sni_host.len() + 3) as u16).to_be_bytes());
+        sni_ext.push(0x00);
+        sni_ext.extend_from_slice(&(sni_host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(sni_host);
+
+        let tls_payload = build_tls_client_hello_with_extensions(&[
+            (0x0033, big_pq_extension),
+            (0x0000, sni_ext),
+        ]);
+        assert!(tls_payload.len() > 600);
+        let full_raw = build_eth_ipv4_tcp([10, 0, 0, 5], [1, 1, 1, 1], 55555, 443, &tls_payload);
+
+        // Truncate inside the >600-byte extension and inside the trailing SNI extension
+        for cut in [200usize, 500, 680, full_raw.len().saturating_sub(5)] {
+            let truncated = &full_raw[..cut.min(full_raw.len())];
+            let f = dissect_frame(LinkType::Ethernet, truncated, &[], &[]);
+            assert!(f.l4_end_offset <= truncated.len());
+            assert!(f.payload_offset <= truncated.len());
+            assert_eq!(f.l4_protocol, "TCP");
+        }
+    }
+
+    #[test]
+    fn dissect_igmp_uses_header_len_and_pushes_igmp_layer() {
+        // 12-byte IGMPv3 MembershipQueryWithSources header + 4-byte source IP = 16 bytes
+        let igmp_v3_payload = [
+            0x11u8, 0x32, 0x00, 0x00, 224, 0, 0, 1, 0x0a, 125, 0, 1, 10, 0, 0, 1,
+        ];
+        let builder = PacketBuilder::ethernet2(
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01],
+        )
+        .ipv4([10, 0, 0, 1], [224, 0, 0, 1], 1);
+        let mut raw = Vec::with_capacity(builder.size(igmp_v3_payload.len()));
+        builder
+            .write(&mut raw, etherparse::IpNumber::IGMP, &igmp_v3_payload)
+            .unwrap();
+
+        let frame = dissect_frame(LinkType::Ethernet, &raw, &[], &[]);
+        assert_eq!(frame.l4_protocol, "IGMP");
+        assert_eq!(frame.l4_end_offset, 14 + 20 + 12);
+        assert!(frame.payload_sha256.is_some());
+        let igmp_layer = frame
+            .layers
+            .layers
+            .iter()
+            .find(|l| l.layer_name == "IGMP")
+            .expect("expected IGMP layer");
+        assert_eq!(igmp_layer.byte_range, Some((34, 46)));
     }
 }
