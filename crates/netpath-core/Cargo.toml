@@ -13,3 +13,5 @@ uuid.workspace = true
 etherparse.workspace = true
 sha2.workspace = true
 hex.workspace = true
+rusqlite.workspace = true
+pcap-file.workspace = true

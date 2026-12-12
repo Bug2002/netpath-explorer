@@ -3,9 +3,13 @@
 pub mod correlator;
 pub mod decoder;
 pub mod model;
+pub mod pcap_io;
 pub mod privacy;
+pub mod storage;
 
 pub use correlator::*;
 pub use decoder::*;
 pub use model::*;
+pub use pcap_io::*;
 pub use privacy::*;
+pub use storage::*;
