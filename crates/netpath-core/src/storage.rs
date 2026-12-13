@@ -2082,6 +2082,7 @@ mod tests {
             global_bpf_filter: Some("tcp port 443".to_string()),
             selected_adapters: vec![],
             tshark_path_override: None,
+            ..AppSettings::default()
         };
         store.save_settings(&custom).unwrap();
         assert_eq!(store.get_settings().unwrap(), custom);

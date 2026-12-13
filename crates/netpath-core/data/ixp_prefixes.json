@@ -1,0 +1,12 @@
+[
+  { "cidr": "80.81.192.0/21", "name": "DE-CIX Frankfurt", "city": "Frankfurt", "country": "DE", "lat": 50.1109, "lon": 8.6821 },
+  { "cidr": "2001:7f8::/64", "name": "DE-CIX Frankfurt", "city": "Frankfurt", "country": "DE", "lat": 50.1109, "lon": 8.6821 },
+  { "cidr": "80.249.208.0/21", "name": "AMS-IX Amsterdam", "city": "Amsterdam", "country": "NL", "lat": 52.3676, "lon": 4.9041 },
+  { "cidr": "2001:7f8:1::/64", "name": "AMS-IX Amsterdam", "city": "Amsterdam", "country": "NL", "lat": 52.3676, "lon": 4.9041 },
+  { "cidr": "195.66.224.0/22", "name": "LINX LON1", "city": "London", "country": "GB", "lat": 51.5074, "lon": -0.1278 },
+  { "cidr": "2001:7f8:4::/64", "name": "LINX LON1", "city": "London", "country": "GB", "lat": 51.5074, "lon": -0.1278 },
+  { "cidr": "206.126.236.0/22", "name": "Equinix IX Ashburn", "city": "Ashburn", "country": "US", "lat": 39.0438, "lon": -77.4874 },
+  { "cidr": "203.119.36.0/24", "name": "NIXI Mumbai", "city": "Mumbai", "country": "IN", "lat": 19.0760, "lon": 72.8777 },
+  { "cidr": "103.247.136.0/22", "name": "Equinix IX Singapore", "city": "Singapore", "country": "SG", "lat": 1.3521, "lon": 103.8198 },
+  { "cidr": "210.173.176.0/22", "name": "JPNAP Tokyo", "city": "Tokyo", "country": "JP", "lat": 35.6762, "lon": 139.6503 }
+]

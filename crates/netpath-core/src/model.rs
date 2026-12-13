@@ -677,6 +677,16 @@ pub struct AppSettings {
     pub selected_adapters: Vec<AdapterCaptureConfig>,
     /// Optional user-specified path to `tshark.exe`.
     pub tshark_path_override: Option<String>,
+    /// Optional directory containing MaxMind `GeoLite2-City.mmdb` / `GeoLite2-ASN.mmdb`.
+    pub geoip_dir: Option<String>,
+    /// Explicit user opt-in for external RDAP, RIPEstat, and RIPE Atlas lookups.
+    pub online_enrichment_opt_in: bool,
+    /// Optional RIPE Atlas API key for launching or querying private measurements.
+    pub ripe_atlas_api_key: Option<String>,
+    /// Maximum TTL hops for active ICMP traceroute probes.
+    pub traceroute_max_hops: u8,
+    /// Per-probe timeout in milliseconds for active traceroute probes.
+    pub traceroute_timeout_ms: u32,
 }
 
 impl Default for AppSettings {
@@ -691,6 +701,11 @@ impl Default for AppSettings {
             global_bpf_filter: None,
             selected_adapters: Vec::new(),
             tshark_path_override: None,
+            geoip_dir: None,
+            online_enrichment_opt_in: false,
+            ripe_atlas_api_key: None,
+            traceroute_max_hops: 30,
+            traceroute_timeout_ms: 1500,
         }
     }
 }
@@ -714,6 +729,248 @@ pub enum PacketReadResult {
     Evicted,
     /// Imported source file is missing or failed SHA-256 / byte-length verification.
     SourceMissingOrModified,
+}
+
+/// Submarine cable system metadata with approximate coordinates (strictly estimated context).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubmarineCable {
+    pub cable_id: String,
+    pub name: String,
+    pub region: String,
+    pub landing_countries: Vec<String>,
+    /// Coordinates as `[lon, lat]` pairs in GeoJSON order.
+    pub coordinates: Vec<[f64; 2]>,
+}
+
+/// Discovered network or host component role in Stage 2 topologies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceType {
+    LocalHost,
+    Adapter,
+    Router,
+    Gateway,
+    LanNeighbor,
+    TransitHop,
+    InternetExchange,
+    CdnEdge,
+    CloudServer,
+    #[default]
+    Unknown,
+}
+
+/// Logical layer classification for Stage 2 topology links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyLayer {
+    Physical,
+    #[default]
+    Network,
+    Service,
+}
+
+/// Operational status of a topology link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStatus {
+    Up,
+    Down,
+    #[default]
+    Unknown,
+}
+
+/// Active route probe mechanism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeProtocol {
+    #[default]
+    Icmp,
+    RipeAtlas,
+}
+
+/// Discovered host, adapter, gateway, LAN neighbor, transit router, IXP, or destination node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub device_id: String,
+    pub device_type: DeviceType,
+    pub name: Option<String>,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+    pub mac_addresses: Vec<String>,
+    pub ips: Vec<String>,
+    pub rdns_hostname: Option<String>,
+    pub asn: Option<u32>,
+    pub as_org: Option<String>,
+    pub country: Option<String>,
+    pub discovery_method: String,
+    pub confidence: Confidence,
+    pub first_seen_ns: i64,
+    pub last_seen_ns: i64,
+    pub missing_notes: Vec<String>,
+}
+
+/// Directed edge connecting two discovered devices in a topology layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkRecord {
+    pub link_id: String,
+    pub layer: TopologyLayer,
+    pub src_device_id: String,
+    pub dst_device_id: String,
+    pub medium: Option<String>,
+    pub status: LinkStatus,
+    pub rtt_ms: Option<f64>,
+    pub estimated: bool,
+    pub cable_name: Option<String>,
+    pub confidence: Confidence,
+    pub source: String,
+}
+
+/// Geographic, ASN, and CDN/IXP enrichment for an IP address (never fabricated when absent).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoRecord {
+    pub ip: String,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub accuracy_radius_km: Option<u32>,
+    pub country: Option<String>,
+    pub city: Option<String>,
+    pub asn: Option<u32>,
+    pub as_org: Option<String>,
+    pub cdn_provider: Option<String>,
+    pub ixp_name: Option<String>,
+    pub is_anycast_or_cdn: bool,
+    pub is_private_or_reserved: bool,
+    pub source: String,
+    pub confidence: Confidence,
+    pub observed_at_ns: i64,
+}
+
+/// Single TTL hop in a traced route (`hop_ip == None` when no router replied).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteHop {
+    pub hop_id: String,
+    pub trace_id: String,
+    pub ttl: u8,
+    pub hop_ip: Option<String>,
+    pub rdns_hostname: Option<String>,
+    pub rtt_min_ms: Option<f64>,
+    pub rtt_avg_ms: Option<f64>,
+    pub rtt_max_ms: Option<f64>,
+    pub probes_sent: u8,
+    pub probes_received: u8,
+    pub is_unknown_hop: bool,
+    pub asn: Option<u32>,
+    pub as_org: Option<String>,
+    pub geo: Option<GeoRecord>,
+    pub estimated_cable: Option<String>,
+    pub ixp_name: Option<String>,
+    pub confidence: Confidence,
+}
+
+impl RouteHop {
+    /// Constructs an honest placeholder for a TTL where no router replied.
+    pub fn unknown_hop(trace_id: impl Into<String>, ttl: u8) -> Self {
+        Self {
+            hop_id: Uuid::new_v4().to_string(),
+            trace_id: trace_id.into(),
+            ttl,
+            hop_ip: None,
+            rdns_hostname: None,
+            rtt_min_ms: None,
+            rtt_avg_ms: None,
+            rtt_max_ms: None,
+            probes_sent: 0,
+            probes_received: 0,
+            is_unknown_hop: true,
+            asn: None,
+            as_org: None,
+            geo: None,
+            estimated_cable: None,
+            ixp_name: None,
+            confidence: Confidence::Unknown,
+        }
+    }
+}
+
+/// Complete hop-by-hop route trace toward a target endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteTrace {
+    pub trace_id: String,
+    pub session_id: Option<String>,
+    pub flow_id: Option<String>,
+    pub target_ip: String,
+    pub target_host: Option<String>,
+    pub probe_protocol: ProbeProtocol,
+    pub tcp_reachable: Option<bool>,
+    pub tcp_probe_port: Option<u16>,
+    pub tcp_connect_ms: Option<f64>,
+    pub max_hops: u8,
+    pub reached_target: bool,
+    pub asymmetric_divergence: bool,
+    pub divergence_note: Option<String>,
+    pub started_at_ns: i64,
+    pub ended_at_ns: i64,
+    pub source: String,
+    pub hops: Vec<RouteHop>,
+}
+
+/// Local routing table gateway / subnet entry from Windows `GetIpForwardTable2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayRoute {
+    pub interface_luid: u64,
+    pub interface_alias: String,
+    pub destination_prefix: String,
+    pub next_hop: Option<String>,
+    pub metric: u32,
+    pub is_default: bool,
+    pub observed_at_ns: i64,
+}
+
+/// Local ARP/NDP neighbor entry from Windows `GetIpNetTable2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanNeighbor {
+    pub interface_luid: u64,
+    pub interface_alias: String,
+    pub ip_address: String,
+    pub mac_address: Option<String>,
+    pub vendor: Option<String>,
+    pub state: String,
+    pub is_router: bool,
+    pub observed_at_ns: i64,
+}
+
+/// Observed IP-to-MAC change on the local LAN across discovery polls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArpConflict {
+    pub conflict_id: String,
+    pub interface_luid: u64,
+    pub interface_alias: String,
+    pub ip_address: String,
+    pub previous_mac: String,
+    pub observed_mac: String,
+    pub detected_at_ns: i64,
+    pub source: String,
+    pub confidence: Confidence,
+}
+
+/// Snapshot of local gateways, LAN ARP/NDP neighbors, and detected MAC conflicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanDiscoverySnapshot {
+    pub observed_at_ns: i64,
+    pub gateways: Vec<GatewayRoute>,
+    pub neighbors: Vec<LanNeighbor>,
+    pub arp_conflicts: Vec<ArpConflict>,
+    pub source: String,
+}
+
+/// Layered physical, network, and service topology graph built from observed evidence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopologyGraph {
+    pub generated_at_ns: i64,
+    pub devices: Vec<Device>,
+    pub links: Vec<LinkRecord>,
+    pub arp_conflicts: Vec<ArpConflict>,
+    pub active_traces: Vec<RouteTrace>,
 }
 
 /// Complete forensic drill-down payload returned for the Evidence Microscope drawer.
@@ -1157,5 +1414,46 @@ mod tests {
             err.to_string(),
             "Source PCAP missing or modified: sample.pcapng"
         );
+    }
+
+    #[test]
+    fn stage1_app_settings_json_without_stage2_fields_deserializes_with_safe_defaults() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"max_packet_rows": 50000}"#).unwrap();
+        assert_eq!(legacy.max_packet_rows, 50_000);
+        assert!(!legacy.online_enrichment_opt_in);
+        assert_eq!(legacy.traceroute_max_hops, 30);
+        assert_eq!(legacy.traceroute_timeout_ms, 1500);
+        assert_eq!(legacy.geoip_dir, None);
+        assert_eq!(legacy.ripe_atlas_api_key, None);
+    }
+
+    #[test]
+    fn stage2_models_round_trip_and_unknown_hop_defaults() {
+        let hop = RouteHop::unknown_hop("trace-1", 4);
+        assert_eq!(hop.ttl, 4);
+        assert!(hop.is_unknown_hop);
+        assert_eq!(hop.hop_ip, None);
+        assert_eq!(hop.confidence, Confidence::Unknown);
+
+        let dev = Device {
+            device_id: "dev-1".to_string(),
+            device_type: DeviceType::Gateway,
+            name: Some("Gateway 192.168.1.1".to_string()),
+            vendor: Some("TP-Link".to_string()),
+            model: None,
+            mac_addresses: vec!["50:c7:bf:11:22:33".to_string()],
+            ips: vec!["192.168.1.1".to_string()],
+            rdns_hostname: None,
+            asn: None,
+            as_org: None,
+            country: None,
+            discovery_method: "iphelper_route".to_string(),
+            confidence: Confidence::Verified,
+            first_seen_ns: 100,
+            last_seen_ns: 200,
+            missing_notes: vec!["Hardware model unavailable".to_string()],
+        };
+        let back: Device = serde_json::from_str(&serde_json::to_string(&dev).unwrap()).unwrap();
+        assert_eq!(back, dev);
     }
 }

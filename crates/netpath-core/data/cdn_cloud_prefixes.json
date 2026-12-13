@@ -1,0 +1,21 @@
+[
+  { "cidr": "1.1.1.0/24", "provider": "Cloudflare", "role": "Anycast DNS / CDN" },
+  { "cidr": "1.0.0.0/24", "provider": "Cloudflare", "role": "Anycast DNS / CDN" },
+  { "cidr": "104.16.0.0/12", "provider": "Cloudflare", "role": "CDN Edge" },
+  { "cidr": "172.64.0.0/13", "provider": "Cloudflare", "role": "CDN Edge" },
+  { "cidr": "2606:4700::/32", "provider": "Cloudflare", "role": "CDN Edge / DNS" },
+  { "cidr": "8.8.8.0/24", "provider": "Google", "role": "Public DNS" },
+  { "cidr": "8.8.4.0/24", "provider": "Google", "role": "Public DNS" },
+  { "cidr": "2001:4860:4860::/48", "provider": "Google", "role": "Public DNS" },
+  { "cidr": "9.9.9.0/24", "provider": "Quad9", "role": "Anycast DNS" },
+  { "cidr": "151.101.0.0/16", "provider": "Fastly", "role": "CDN Edge" },
+  { "cidr": "199.232.0.0/16", "provider": "Fastly", "role": "CDN Edge" },
+  { "cidr": "13.32.0.0/15", "provider": "AWS CloudFront", "role": "CDN Edge" },
+  { "cidr": "52.84.0.0/15", "provider": "AWS CloudFront", "role": "CDN Edge" },
+  { "cidr": "108.156.0.0/14", "provider": "AWS CloudFront", "role": "CDN Edge" },
+  { "cidr": "23.32.0.0/11", "provider": "Akamai", "role": "CDN Edge" },
+  { "cidr": "104.64.0.0/10", "provider": "Akamai", "role": "CDN Edge" },
+  { "cidr": "13.107.0.0/16", "provider": "Microsoft Azure", "role": "Cloud / Edge" },
+  { "cidr": "20.0.0.0/11", "provider": "Microsoft Azure", "role": "Cloud" },
+  { "cidr": "52.96.0.0/12", "provider": "Microsoft 365 / Azure", "role": "Cloud" }
+]

@@ -20,3 +20,6 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 tokio = { version = "1.54", features = ["full"] }
 windows = "0.101"
 pcap = "2.5"
+ipnet = "2.12"
+maxminddb = "0.33"
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "gzip", "json"] }

@@ -1,5 +1,6 @@
 //! Core domain models, packet dissectors, flow correlator, and storage for NETPATH EXPLORER.
 
+pub mod catalogs;
 pub mod correlator;
 pub mod decoder;
 pub mod ipc;
@@ -10,6 +11,7 @@ pub mod storage;
 pub mod tshark;
 pub mod win_telemetry;
 
+pub use catalogs::*;
 pub use correlator::*;
 pub use decoder::*;
 pub use ipc::*;

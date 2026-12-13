@@ -16,10 +16,14 @@ hex.workspace = true
 rusqlite.workspace = true
 pcap-file.workspace = true
 tokio.workspace = true
+ipnet.workspace = true
+maxminddb.workspace = true
+ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
