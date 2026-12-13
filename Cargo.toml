@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/netpath-core", "crates/netpath-capture"]
+members = ["crates/netpath-core", "crates/netpath-capture", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

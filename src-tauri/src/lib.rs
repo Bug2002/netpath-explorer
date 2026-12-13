@@ -1,0 +1,52 @@
+//! Tauri v2 desktop application entry point wiring state, plugins, commands,
+//! background telemetry polling, and clean exit teardown.
+
+pub mod commands;
+pub mod state;
+
+use tauri::Manager;
+
+use crate::state::AppState;
+
+/// Builds and runs the NETPATH EXPLORER Tauri v2 desktop application.
+pub fn run() {
+    let state = AppState::open_default().expect("Failed to initialize NETPATH EXPLORER state");
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .setup(|app| {
+            let state = app.state::<AppState>().inner().clone();
+            state.start_background_poller(Some(app.handle().clone()));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_dashboard_snapshot,
+            commands::list_sessions,
+            commands::list_live_sockets,
+            commands::list_flows,
+            commands::get_flow_evidence,
+            commands::list_packets,
+            commands::get_packet_detail,
+            commands::deep_decode_packet_tshark,
+            commands::import_pcap,
+            commands::list_adapters,
+            commands::start_capture,
+            commands::stop_capture,
+            commands::list_audit_logs,
+            commands::get_settings,
+            commands::update_settings,
+            commands::reset_session_data,
+        ])
+        .build(tauri::generate_context!())
+        .expect("Failed to build NETPATH EXPLORER Tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<AppState>().inner().clone();
+            tauri::async_runtime::block_on(async move {
+                let _ = state.stop_capture().await;
+            });
+        }
+    });
+}
