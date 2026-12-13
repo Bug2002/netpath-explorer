@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/netpath-core"]
+members = ["crates/netpath-core", "crates/netpath-capture"]
 
 [workspace.package]
 version = "0.1.0"

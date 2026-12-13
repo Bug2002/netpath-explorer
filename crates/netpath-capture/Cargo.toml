@@ -1,0 +1,26 @@
+[package]
+name = "netpath-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Elevated multi-adapter Npcap and Sysmon capture worker for NETPATH EXPLORER"
+
+[dependencies]
+netpath-core = { path = "../netpath-core" }
+pcap.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_EventLog",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+uuid.workspace = true

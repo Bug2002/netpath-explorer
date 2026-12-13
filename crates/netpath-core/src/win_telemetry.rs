@@ -54,6 +54,40 @@ pub fn list_local_ips_and_macs() -> Result<(Vec<IpAddr>, Vec<String>), CoreError
     }
 }
 
+/// Host adapter metadata collected from Windows IP Helper (`GetAdaptersAddresses`)
+/// for enriching Npcap interface listings with friendly aliases and MAC addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAdapterMeta {
+    /// Windows adapter GUID/name (`AdapterName`, e.g., `"{...}"`).
+    pub adapter_guid: String,
+    /// Friendly Windows interface alias (`"Wi-Fi"`, `"Ethernet"`, etc.).
+    pub friendly_name: String,
+    /// Adapter description string, if available.
+    pub description: Option<String>,
+    /// Colon-separated lowercase MAC address, if 6-byte hardware address present.
+    pub mac_address: Option<String>,
+    /// Whether `OperStatus == IfOperStatusUp`.
+    pub is_up: bool,
+    /// Whether `IfType == IF_TYPE_SOFTWARE_LOOPBACK` (24).
+    pub is_loopback: bool,
+    /// Configured unicast IPv4/IPv6 addresses.
+    pub ip_addresses: Vec<String>,
+}
+
+/// Enumerates Windows local adapter metadata (`AdapterName`, friendly alias, MAC, status, and IPs) without elevation.
+pub fn list_local_adapter_metadata() -> Result<Vec<LocalAdapterMeta>, CoreError> {
+    #[cfg(windows)]
+    {
+        win_impl::list_local_adapter_metadata()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(CoreError::Platform(
+            "Windows adapter metadata enumeration is only supported on Windows".to_string(),
+        ))
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::collections::{HashMap, HashSet};
@@ -95,8 +129,10 @@ mod win_impl {
 
     use crate::model::{Confidence, CoreError, InterfaceThroughput, ProcessRecord, SocketSnapshot};
     use crate::storage::now_ns;
+    use super::LocalAdapterMeta;
 
     const NDIS_IF_FILTER_FLAG: u8 = 0x02;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
     const TABLE_QUERY_MAX_ATTEMPTS: usize = 6;
 
     struct OwnedHandle(HANDLE);
@@ -209,6 +245,31 @@ mod win_impl {
     }
 
     pub(super) fn list_local_ips_and_macs() -> Result<(Vec<IpAddr>, Vec<String>), CoreError> {
+        let adapters = list_local_adapter_metadata()?;
+        let mut ips = Vec::new();
+        let mut seen_ips = HashSet::new();
+        let mut macs = Vec::new();
+        let mut seen_macs = HashSet::new();
+
+        for adapter in adapters {
+            if let Some(mac) = adapter.mac_address {
+                if seen_macs.insert(mac.clone()) {
+                    macs.push(mac);
+                }
+            }
+            for ip_str in adapter.ip_addresses {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    if seen_ips.insert(ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+        }
+
+        Ok((ips, macs))
+    }
+
+    pub(super) fn list_local_adapter_metadata() -> Result<Vec<LocalAdapterMeta>, CoreError> {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut buf_bytes: u32 = 16 * 1024;
         let mut buf: Vec<u64> = Vec::new();
@@ -235,7 +296,7 @@ mod win_impl {
                 break;
             }
             if rc == ERROR_NO_DATA.0 {
-                return Ok((Vec::new(), Vec::new()));
+                return Ok(Vec::new());
             }
             if rc == ERROR_BUFFER_OVERFLOW.0 || rc == ERROR_INSUFFICIENT_BUFFER.0 {
                 buf_bytes = actual_bytes.max(buf_bytes.saturating_mul(2));
@@ -252,11 +313,7 @@ mod win_impl {
             ));
         }
 
-        let mut ips = Vec::new();
-        let mut seen_ips = HashSet::new();
-        let mut macs = Vec::new();
-        let mut seen_macs = HashSet::new();
-
+        let mut adapters = Vec::new();
         let buf_start = buf.as_ptr() as usize;
         let buf_end = buf_start + buf.len() * size_of::<u64>();
         let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
@@ -269,8 +326,13 @@ mod win_impl {
             // SAFETY: `cur` is bounds-checked inside `buf`; `read_unaligned` avoids alignment assumptions.
             let adapter = unsafe { std::ptr::read_unaligned(cur) };
 
-            if adapter.PhysicalAddressLength == 6 {
-                let mac = format!(
+            let adapter_guid = read_cstr_in_buf(adapter.AdapterName.0, buf_start, buf_end);
+            let friendly_name = read_cwstr_in_buf(adapter.FriendlyName.0, buf_start, buf_end);
+            let desc_raw = read_cwstr_in_buf(adapter.Description.0, buf_start, buf_end);
+            let description = (!desc_raw.is_empty()).then_some(desc_raw);
+
+            let mac_address = (adapter.PhysicalAddressLength == 6).then(|| {
+                format!(
                     "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     adapter.PhysicalAddress[0],
                     adapter.PhysicalAddress[1],
@@ -278,12 +340,11 @@ mod win_impl {
                     adapter.PhysicalAddress[3],
                     adapter.PhysicalAddress[4],
                     adapter.PhysicalAddress[5]
-                );
-                if seen_macs.insert(mac.clone()) {
-                    macs.push(mac);
-                }
-            }
+                )
+            });
 
+            let mut ip_addresses = Vec::new();
+            let mut seen_ips = HashSet::new();
             let mut ua_ptr = adapter.FirstUnicastAddress.cast_const();
             while !ua_ptr.is_null() {
                 if !in_buf_range(
@@ -315,7 +376,7 @@ mod win_impl {
                             unsafe { sa_in.sin_addr.S_un.S_addr }.to_ne_bytes(),
                         ));
                         if seen_ips.insert(ip) {
-                            ips.push(ip);
+                            ip_addresses.push(ip.to_string());
                         }
                     } else if family == AF_INET6
                         && sa_len >= size_of::<SOCKADDR_IN6>() as i32
@@ -331,7 +392,7 @@ mod win_impl {
                             unsafe { std::ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN6>()) };
                         let ip = IpAddr::V6(Ipv6Addr::from(unsafe { sa_in6.sin6_addr.u.Byte }));
                         if seen_ips.insert(ip) {
-                            ips.push(ip);
+                            ip_addresses.push(ip.to_string());
                         }
                     }
                 }
@@ -339,10 +400,64 @@ mod win_impl {
                 ua_ptr = ua.Next.cast_const();
             }
 
+            let resolved_friendly = if !friendly_name.is_empty() {
+                friendly_name
+            } else if let Some(d) = &description {
+                d.clone()
+            } else {
+                adapter_guid.clone()
+            };
+
+            adapters.push(LocalAdapterMeta {
+                adapter_guid,
+                friendly_name: resolved_friendly,
+                description,
+                mac_address,
+                is_up: adapter.OperStatus == IfOperStatusUp,
+                is_loopback: adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK,
+                ip_addresses,
+            });
+
             cur = adapter.Next.cast_const();
         }
 
-        Ok((ips, macs))
+        Ok(adapters)
+    }
+
+    fn read_cstr_in_buf(ptr: *const u8, buf_start: usize, buf_end: usize) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let addr = ptr as usize;
+        if addr < buf_start || addr >= buf_end {
+            return String::new();
+        }
+        let max_len = buf_end - addr;
+        // SAFETY: `addr..buf_end` is within the allocated `buf`.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, max_len) };
+        let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..len]).trim().to_string()
+    }
+
+    fn read_cwstr_in_buf(ptr: *const u16, buf_start: usize, buf_end: usize) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let addr = ptr as usize;
+        if addr < buf_start || addr >= buf_end {
+            return String::new();
+        }
+        let max_units = (buf_end - addr) / size_of::<u16>();
+        let mut units = Vec::new();
+        for idx in 0..max_units {
+            // SAFETY: Each `u16` read stays strictly within `[buf_start, buf_end)`; `read_unaligned` handles arbitrary alignment.
+            let ch = unsafe { ptr.add(idx).read_unaligned() };
+            if ch == 0 {
+                break;
+            }
+            units.push(ch);
+        }
+        String::from_utf16_lossy(&units).trim().to_string()
     }
 
     type ProcMetaMap = HashMap<u32, (Option<String>, Option<String>)>;
@@ -866,6 +981,11 @@ mod tests {
                 .all(|m| m.len() == 17 && m.chars().filter(|&c| c == ':').count() == 5),
             "MAC addresses must be colon-separated hex: {macs:?}"
         );
+
+        let metas = list_local_adapter_metadata()
+            .expect("list_local_adapter_metadata should succeed unprivileged");
+        assert!(!metas.is_empty(), "expected at least 1 local adapter metadata entry");
+        assert!(metas.iter().all(|m| !m.friendly_name.trim().is_empty()));
     }
 
     #[cfg(windows)]

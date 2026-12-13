@@ -2,6 +2,7 @@
 
 pub mod correlator;
 pub mod decoder;
+pub mod ipc;
 pub mod model;
 pub mod pcap_io;
 pub mod privacy;
@@ -11,6 +12,7 @@ pub mod win_telemetry;
 
 pub use correlator::*;
 pub use decoder::*;
+pub use ipc::*;
 pub use model::*;
 pub use pcap_io::*;
 pub use privacy::*;
