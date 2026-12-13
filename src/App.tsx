@@ -1,0 +1,400 @@
+import { useCallback, useEffect, useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  Activity,
+  AlertOctagon,
+  FileSearch,
+  Network,
+  Settings,
+  X,
+} from "lucide-react";
+import { netpathApi } from "./api/tauri";
+import { ConnectionsView } from "./components/ConnectionsView";
+import { EvidenceMicroscopeDrawer } from "./components/EvidenceMicroscopeDrawer";
+import { LiveMonitorView } from "./components/LiveMonitorView";
+import { PacketInspectorView } from "./components/PacketInspectorView";
+import { SettingsAuditView } from "./components/SettingsAuditView";
+import { TopStatusRail } from "./components/TopStatusRail";
+import type {
+  AdapterCaptureConfig,
+  AdapterInfo,
+  AppSettings,
+  AuditLogEntry,
+  CaptureSession,
+  FlowEvidence,
+  FlowFilter,
+  FlowRecord,
+  HostDashboardSnapshot,
+  PacketFilter,
+  PacketRecord,
+  SocketSnapshot,
+} from "./types/netpath";
+
+type ScreenTab = "monitor" | "connections" | "packets" | "settings";
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<ScreenTab>("monitor");
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<HostDashboardSnapshot | null>(null);
+  const [sessions, setSessions] = useState<CaptureSession[]>([]);
+  const [sockets, setSockets] = useState<SocketSnapshot[]>([]);
+  const [flows, setFlows] = useState<FlowRecord[]>([]);
+  const [packets, setPackets] = useState<PacketRecord[]>([]);
+  const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+
+  const [flowFilter, setFlowFilter] = useState<FlowFilter>({ limit: 250 });
+  const [packetFilter, setPacketFilter] = useState<PacketFilter>({ limit: 200, offset: 0 });
+
+  const [selectedFlowId, setSelectedFlowId] = useState<string | null>(null);
+  const [flowEvidence, setFlowEvidence] = useState<FlowEvidence | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [evidenceError, setEvidenceError] = useState<string | null>(null);
+
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [isStarting, setIsStarting] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
+
+  const effectiveSessionId = selectedSessionId ?? snapshot?.session?.session_id ?? null;
+
+  const refreshCoreViews = useCallback(async () => {
+    try {
+      const [snap, sessList, liveSocks, audits] = await Promise.all([
+        netpathApi.getDashboardSnapshot(selectedSessionId),
+        netpathApi.listSessions(),
+        netpathApi.listLiveSockets(),
+        netpathApi.listAuditLogs(200),
+      ]);
+      const resolvedSid = selectedSessionId ?? snap.session?.session_id ?? null;
+      const [flowList, pktList] = await Promise.all([
+        netpathApi.listFlows(resolvedSid, flowFilter),
+        netpathApi.listPackets(resolvedSid, packetFilter),
+      ]);
+      setSnapshot(snap);
+      setSessions(sessList);
+      setSockets(liveSocks);
+      setFlows(flowList);
+      setPackets(pktList);
+      setAuditLogs(audits);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  }, [selectedSessionId, flowFilter, packetFilter]);
+
+  const refreshSettingsAndAdapters = useCallback(async () => {
+    try {
+      const [cfg, adps] = await Promise.all([
+        netpathApi.getSettings(),
+        netpathApi.listAdapters().catch((err) => {
+          setBannerError(String(err));
+          return [] as AdapterInfo[];
+        }),
+      ]);
+      setSettings(cfg);
+      setAdapters(adps);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSettingsAndAdapters();
+    void refreshCoreViews();
+  }, [refreshSettingsAndAdapters, refreshCoreViews]);
+
+  // Keep flows, packets, and sockets refreshed smoothly while viewing active sessions.
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void Promise.all([
+        netpathApi.listLiveSockets().then(setSockets),
+        netpathApi.listFlows(effectiveSessionId, flowFilter).then(setFlows),
+        netpathApi.listPackets(effectiveSessionId, packetFilter).then(setPackets),
+      ]).catch(() => undefined);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [effectiveSessionId, flowFilter, packetFilter]);
+
+  useEffect(() => {
+    let unlistenStats: (() => void) | undefined;
+    let unlistenErr: (() => void) | undefined;
+
+    netpathApi
+      .onCaptureStats((ev) => {
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const activeViewingMatches =
+            selectedSessionId === null || selectedSessionId === ev.session_id;
+          if (!activeViewingMatches) return prev;
+          return {
+            ...prev,
+            total_flows: ev.total_flows,
+            total_packets: ev.total_packets,
+            evicted_packets: ev.evicted_packets,
+            total_bytes: ev.total_bytes,
+            throughput_series: ev.throughput_series,
+            sensor_stats: ev.sensor_stats,
+            interface_throughputs: ev.interface_throughputs,
+            live_socket_count: ev.live_socket_count,
+            live_process_count: ev.live_process_count,
+            packets_per_sec: ev.packets_per_sec,
+            mbps: ev.mbps,
+          };
+        });
+      })
+      .then((fn) => {
+        unlistenStats = fn;
+      })
+      .catch(() => undefined);
+
+    netpathApi
+      .onCaptureError((ev) => {
+        setBannerError(ev.fatal ? `Capture failed: ${ev.message}` : ev.message);
+      })
+      .then((fn) => {
+        unlistenErr = fn;
+      })
+      .catch(() => undefined);
+
+    return () => {
+      unlistenStats?.();
+      unlistenErr?.();
+    };
+  }, [selectedSessionId]);
+
+  const handleSelectFlow = async (flowId: string) => {
+    setSelectedFlowId(flowId);
+    setEvidenceLoading(true);
+    setEvidenceError(null);
+    try {
+      const ev = await netpathApi.getFlowEvidence(flowId);
+      setFlowEvidence(ev);
+    } catch (err) {
+      setEvidenceError(String(err));
+      setFlowEvidence(null);
+    } finally {
+      setEvidenceLoading(false);
+    }
+  };
+
+  const handleStartCapture = async () => {
+    setBannerError(null);
+    let targets: AdapterCaptureConfig[] = settings?.selected_adapters ?? [];
+    if (targets.length === 0) {
+      const supportedUp = adapters.filter((a) => a.supported && a.is_up);
+      if (supportedUp.length === 0) {
+        setActiveTab("settings");
+        setBannerError("Select at least one supported Npcap adapter in Settings before starting capture.");
+        return;
+      }
+      targets = supportedUp.map((a) => ({
+        id: a.id,
+        name: a.name,
+        link_type: a.link_type,
+        bpf_filter: null,
+        promiscuous: !a.is_loopback,
+      }));
+    }
+
+    setIsStarting(true);
+    try {
+      const session = await netpathApi.startCapture(targets);
+      setSelectedSessionId(session.session_id);
+      await refreshCoreViews();
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsStarting(false);
+    }
+  };
+
+  const handleStopCapture = async () => {
+    setIsStopping(true);
+    setBannerError(null);
+    try {
+      await netpathApi.stopCapture();
+      await refreshCoreViews();
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsStopping(false);
+    }
+  };
+
+  const handleImportPcap = async () => {
+    setBannerError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        title: "Import PCAP / PCAPNG Capture File",
+        filters: [
+          { name: "Packet Captures", extensions: ["pcap", "pcapng", "cap"] },
+        ],
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      setIsImporting(true);
+      const session = await netpathApi.importPcap(selected);
+      setSelectedSessionId(session.session_id);
+      setSelectedFlowId(null);
+      setFlowEvidence(null);
+      await refreshCoreViews();
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    const saved = await netpathApi.updateSettings(next);
+    setSettings(saved);
+    await refreshCoreViews();
+  };
+
+  const handleResetData = async () => {
+    await netpathApi.resetSessionData();
+    setSelectedSessionId(null);
+    setSelectedFlowId(null);
+    setFlowEvidence(null);
+    await refreshCoreViews();
+  };
+
+  const navItems: { id: ScreenTab; label: string; icon: typeof Activity }[] = [
+    { id: "monitor", label: "Live Monitor", icon: Activity },
+    { id: "connections", label: "Connections", icon: Network },
+    { id: "packets", label: "Packet Inspector", icon: FileSearch },
+    { id: "settings", label: "Settings & Audit", icon: Settings },
+  ];
+
+  const isCaptureActive = snapshot?.sensor_stats.capture_mode === "live_npcap";
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0B1016] text-slate-100">
+      <TopStatusRail
+        snapshot={snapshot}
+        sessions={sessions}
+        selectedSessionId={selectedSessionId}
+        onSelectSession={(sid) => {
+          setSelectedSessionId(sid);
+          setSelectedFlowId(null);
+          setFlowEvidence(null);
+        }}
+        onStartCapture={handleStartCapture}
+        onStopCapture={handleStopCapture}
+        onImportPcap={handleImportPcap}
+        isStarting={isStarting}
+        isStopping={isStopping}
+        isImporting={isImporting}
+        onJumpToMonitor={() => setActiveTab("monitor")}
+      />
+
+      {bannerError && (
+        <div className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-500/15 px-4 py-2 text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertOctagon className="h-4 w-4 shrink-0 text-rose-300" />
+            <span>{bannerError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBannerError(null)}
+            className="rounded p-0.5 hover:bg-rose-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-1 overflow-hidden">
+        <nav className="flex w-48 shrink-0 flex-col gap-1 border-r border-[#1E2B3A] bg-[#0F151E] p-2.5">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`flex items-center gap-2.5 rounded-md px-3 py-2 text-left text-xs font-medium transition ${
+                  active
+                    ? "border border-cyan-500/40 bg-cyan-500/15 text-cyan-200"
+                    : "border border-transparent text-slate-400 hover:bg-[#16202C] hover:text-slate-200"
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <main className="flex-1 overflow-y-auto p-4">
+          {activeTab === "monitor" && (
+            <LiveMonitorView
+              snapshot={snapshot}
+              onInspectProcessFlows={(pid) => {
+                setFlowFilter({ limit: 250, process_id: pid });
+                setActiveTab("connections");
+              }}
+              onInspectRemoteFlows={(ip) => {
+                setFlowFilter({ limit: 250, ip });
+                setActiveTab("connections");
+              }}
+            />
+          )}
+
+          {activeTab === "connections" && (
+            <ConnectionsView
+              flows={flows}
+              sockets={sockets}
+              filter={flowFilter}
+              onChangeFilter={setFlowFilter}
+              selectedFlowId={selectedFlowId}
+              onSelectFlow={handleSelectFlow}
+            />
+          )}
+
+          {activeTab === "packets" && (
+            <PacketInspectorView
+              packets={packets}
+              filter={packetFilter}
+              onChangeFilter={setPacketFilter}
+            />
+          )}
+
+          {activeTab === "settings" && (
+            <SettingsAuditView
+              settings={settings}
+              adapters={adapters}
+              auditLogs={auditLogs}
+              isCaptureActive={isCaptureActive}
+              onRefreshAdapters={() => void refreshSettingsAndAdapters()}
+              onSaveSettings={handleSaveSettings}
+              onResetSessionData={handleResetData}
+            />
+          )}
+        </main>
+      </div>
+
+      <EvidenceMicroscopeDrawer
+        evidence={flowEvidence}
+        loading={evidenceLoading}
+        error={evidenceError}
+        onClose={() => {
+          setSelectedFlowId(null);
+          setFlowEvidence(null);
+          setEvidenceError(null);
+        }}
+        onInspectPackets={(flowId) => {
+          setPacketFilter({ flow_id: flowId, limit: 200, offset: 0 });
+          setActiveTab("packets");
+          setSelectedFlowId(null);
+          setFlowEvidence(null);
+        }}
+      />
+    </div>
+  );
+}
+
+export default App;

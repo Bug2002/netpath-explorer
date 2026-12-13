@@ -1,0 +1,486 @@
+import { useEffect, useMemo, useState } from "react";
+import { RefreshCw, Save, Shield, Trash2 } from "lucide-react";
+import type {
+  AdapterCaptureConfig,
+  AdapterInfo,
+  AppSettings,
+  AuditLogEntry,
+  PrivacyMode,
+} from "../types/netpath";
+import { formatDateTimeNs, linkTypeLabel } from "../utils/format";
+
+interface SettingsAuditViewProps {
+  settings: AppSettings | null;
+  adapters: AdapterInfo[];
+  auditLogs: AuditLogEntry[];
+  isCaptureActive: boolean;
+  onRefreshAdapters: () => void;
+  onSaveSettings: (next: AppSettings) => Promise<void>;
+  onResetSessionData: () => Promise<void>;
+}
+
+export function SettingsAuditView({
+  settings,
+  adapters,
+  auditLogs,
+  isCaptureActive,
+  onRefreshAdapters,
+  onSaveSettings,
+  onResetSessionData,
+}: SettingsAuditViewProps) {
+  const [draft, setDraft] = useState<AppSettings | null>(settings);
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [auditSearch, setAuditSearch] = useState("");
+
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
+  const filteredAudits = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase();
+    if (!q) return auditLogs;
+    return auditLogs.filter(
+      (a) =>
+        a.action.toLowerCase().includes(q) ||
+        a.os_user.toLowerCase().includes(q) ||
+        JSON.stringify(a.details_json).toLowerCase().includes(q),
+    );
+  }, [auditLogs, auditSearch]);
+
+  if (!draft) {
+    return <div className="text-xs text-slate-400">Loading settings...</div>;
+  }
+
+  const toggleAdapter = (adapter: AdapterInfo) => {
+    if (!adapter.supported) return;
+    const exists = draft.selected_adapters.some((a) => a.id === adapter.id);
+    const selected_adapters: AdapterCaptureConfig[] = exists
+      ? draft.selected_adapters.filter((a) => a.id !== adapter.id)
+      : [
+          ...draft.selected_adapters,
+          {
+            id: adapter.id,
+            name: adapter.name,
+            link_type: adapter.link_type,
+            bpf_filter: null,
+            promiscuous: !adapter.is_loopback,
+          },
+        ];
+    setDraft({ ...draft, selected_adapters });
+  };
+
+  const updateAdapterConfig = (
+    id: string,
+    patch: Partial<Pick<AdapterCaptureConfig, "bpf_filter" | "promiscuous">>,
+  ) => {
+    setDraft({
+      ...draft,
+      selected_adapters: draft.selected_adapters.map((a) =>
+        a.id === id ? { ...a, ...patch } : a,
+      ),
+    });
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setSaveError(null);
+    setSaveMessage(null);
+    try {
+      await onSaveSettings(draft);
+      setSaveMessage("Settings saved and recorded to audit log.");
+    } catch (err) {
+      setSaveError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReset = async () => {
+    setResetting(true);
+    setSaveError(null);
+    try {
+      await onResetSessionData();
+      setConfirmReset(false);
+      setSaveMessage("Cleared SQLite session data and PCAPNG ring buffer.");
+    } catch (err) {
+      setSaveError(String(err));
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const segmentMb = Math.max(1, Math.round(draft.pcap_segment_max_bytes / (1024 * 1024)));
+
+  return (
+    <div className="space-y-4">
+      {saveMessage && (
+        <div className="rounded border border-emerald-500/35 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-200">
+          {saveMessage}
+        </div>
+      )}
+      {saveError && (
+        <div className="rounded border border-rose-500/40 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+          {saveError}
+        </div>
+      )}
+
+      {/* Multi-Adapter Selector */}
+      <section className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs">
+        <div className="mb-3 flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Npcap Capture Adapters (Multi-Adapter Simultaneous)
+            </h2>
+            <p className="text-slate-400">
+              Select physical, loopback, or virtual VPN adapters to monitor simultaneously via
+              multi-IDB PCAPNG capture.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onRefreshAdapters}
+            className="inline-flex items-center gap-1.5 rounded border border-[#243447] bg-[#16202C] px-2.5 py-1 text-xs text-slate-200 hover:border-cyan-500/45"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh Adapters
+          </button>
+        </div>
+
+        <div className="space-y-1.5">
+          {adapters.length === 0 ? (
+            <div className="rounded border border-[#1E2B3A] bg-[#0B1016] p-3 text-slate-400">
+              No Npcap adapters discovered. Verify Npcap service is running.
+            </div>
+          ) : (
+            adapters.map((adapter) => {
+              const cfg = draft.selected_adapters.find((a) => a.id === adapter.id);
+              const checked = !!cfg;
+              return (
+                <div
+                  key={adapter.id}
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded border px-3 py-2 ${
+                    checked
+                      ? "border-cyan-500/45 bg-cyan-500/10"
+                      : "border-[#1E2B3A] bg-[#0B1016]"
+                  }`}
+                >
+                  <label className="flex min-w-[260px] flex-1 cursor-pointer items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!adapter.supported}
+                      onChange={() => toggleAdapter(adapter)}
+                      className="mt-0.5 accent-cyan-400"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-100">{adapter.name}</span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                            adapter.is_up
+                              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                              : "border-slate-600/50 bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {adapter.is_up ? "Up" : "Down"}
+                        </span>
+                        <span className="rounded border border-[#243447] bg-[#121923] px-1.5 py-0.5 text-[10px] text-slate-300">
+                          {linkTypeLabel(adapter.link_type)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-slate-500 font-mono-tabular">
+                        {adapter.id}
+                        {adapter.mac_address ? ` • MAC ${adapter.mac_address}` : ""}
+                        {adapter.ip_addresses.length > 0
+                          ? ` • ${adapter.ip_addresses.join(", ")}`
+                          : ""}
+                      </div>
+                    </div>
+                  </label>
+
+                  {checked && cfg && (
+                    <div className="flex items-center gap-3">
+                      <label className="inline-flex items-center gap-1.5 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={cfg.promiscuous}
+                          onChange={(e) =>
+                            updateAdapterConfig(adapter.id, { promiscuous: e.target.checked })
+                          }
+                          className="accent-cyan-400"
+                        />
+                        Promiscuous
+                      </label>
+                      <input
+                        type="text"
+                        value={cfg.bpf_filter ?? ""}
+                        onChange={(e) =>
+                          updateAdapterConfig(adapter.id, {
+                            bpf_filter: e.target.value || null,
+                          })
+                        }
+                        placeholder="Adapter BPF (optional)"
+                        className="w-44 rounded border border-[#243447] bg-[#0B1016] px-2 py-1 text-[11px] text-slate-200 font-mono-tabular placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* Privacy & Retention */}
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <Shield className="h-4 w-4 text-cyan-300" />
+            Privacy &amp; Capture Policy
+          </div>
+
+          <div className="space-y-2">
+            {(
+              [
+                {
+                  value: "metadata_first" as PrivacyMode,
+                  title: "Strict Metadata-First (Default)",
+                  desc: "Dissects DNS & TLS 1.3 ClientHello SNI in RAM; truncates PCAPNG disk bytes at L4 headers and redacts HTTP paths in SQLite.",
+                },
+                {
+                  value: "full_payload" as PrivacyMode,
+                  title: "Full Payload & URLs (Opt-In)",
+                  desc: "Retains full captured frames in the bounded PCAPNG ring buffer and persists cleartext HTTP paths in SQLite.",
+                },
+              ] as const
+            ).map((opt) => (
+              <label
+                key={opt.value}
+                className={`block cursor-pointer rounded border p-2.5 ${
+                  draft.privacy_mode === opt.value
+                    ? "border-cyan-500/50 bg-cyan-500/10"
+                    : "border-[#1E2B3A] bg-[#0B1016]"
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold text-slate-100">
+                  <input
+                    type="radio"
+                    name="privacy_mode"
+                    checked={draft.privacy_mode === opt.value}
+                    onChange={() => setDraft({ ...draft, privacy_mode: opt.value })}
+                    className="accent-cyan-400"
+                  />
+                  {opt.title}
+                </div>
+                <p className="mt-1 pl-5 text-slate-400">{opt.desc}</p>
+              </label>
+            ))}
+          </div>
+
+          <label className="block">
+            <span className="text-slate-400">Global BPF Filter (fallback when adapter filter is empty)</span>
+            <input
+              type="text"
+              value={draft.global_bpf_filter ?? ""}
+              onChange={(e) =>
+                setDraft({ ...draft, global_bpf_filter: e.target.value || null })
+              }
+              placeholder="e.g. tcp or udp port 53"
+              className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
+            />
+          </label>
+
+          <label className="block">
+            <span className="text-slate-400">TShark Path Override (optional)</span>
+            <input
+              type="text"
+              value={draft.tshark_path_override ?? ""}
+              onChange={(e) =>
+                setDraft({ ...draft, tshark_path_override: e.target.value || null })
+              }
+              placeholder="Auto-detect C:\Program Files\Wireshark\tshark.exe or PATH"
+              className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
+            />
+          </label>
+        </div>
+
+        <div className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs space-y-3">
+          <h3 className="text-sm font-semibold text-slate-100">
+            Ring Buffer &amp; SQLite Retention
+          </h3>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-slate-400">PCAPNG Segment Size (MB)</span>
+              <input
+                type="number"
+                min={1}
+                value={segmentMb}
+                onChange={(e) => {
+                  const mb = Math.max(1, Number(e.target.value) || 1);
+                  setDraft({ ...draft, pcap_segment_max_bytes: mb * 1024 * 1024 });
+                }}
+                className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular focus:border-cyan-500/60 focus:outline-none"
+              />
+            </label>
+
+            <label className="block">
+              <span className="text-slate-400">Max Retained Segments</span>
+              <input
+                type="number"
+                min={1}
+                value={draft.pcap_max_segments}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    pcap_max_segments: Math.max(1, Number(e.target.value) || 1),
+                  })
+                }
+                className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular focus:border-cyan-500/60 focus:outline-none"
+              />
+            </label>
+
+            <label className="block">
+              <span className="text-slate-400">Max SQLite Packet Rows</span>
+              <input
+                type="number"
+                min={100}
+                step={1000}
+                value={draft.max_packet_rows}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    max_packet_rows: Math.max(1, Number(e.target.value) || 1),
+                  })
+                }
+                className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular focus:border-cyan-500/60 focus:outline-none"
+              />
+            </label>
+
+            <label className="block">
+              <span className="text-slate-400">In-RAM Dissection Snaplen</span>
+              <input
+                type="number"
+                min={128}
+                step={512}
+                value={draft.in_ram_snaplen}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    in_ram_snaplen: Math.max(128, Number(e.target.value) || 16384),
+                  })
+                }
+                className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular focus:border-cyan-500/60 focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded border border-cyan-500/45 bg-cyan-500/20 px-3.5 py-1.5 font-medium text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {saving ? "Saving..." : "Save Settings"}
+            </button>
+
+            {!confirmReset ? (
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                disabled={isCaptureActive}
+                title={
+                  isCaptureActive
+                    ? "Stop active capture before resetting session data"
+                    : "Delete captured flows, packets, and PCAPNG segments"
+                }
+                className="inline-flex items-center gap-1.5 rounded border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Reset Session Data
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  disabled={resetting}
+                  className="rounded border border-rose-500 bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-500"
+                >
+                  {resetting ? "Clearing..." : "Confirm Wipe"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="rounded border border-[#243447] bg-[#16202C] px-2.5 py-1.5 text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Audit Logs */}
+      <section className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Immutable Local Audit Log</h3>
+            <p className="text-slate-400">
+              Records start/stop capture, privacy toggles, retention evictions, imports, and resets.
+            </p>
+          </div>
+          <input
+            type="text"
+            value={auditSearch}
+            onChange={(e) => setAuditSearch(e.target.value)}
+            placeholder="Filter audit actions or details..."
+            className="w-64 rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1 text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none"
+          />
+        </div>
+
+        <div className="max-h-72 overflow-auto rounded border border-[#1E2B3A] bg-[#0B1016]">
+          <table className="w-full border-collapse text-left">
+            <thead className="sticky top-0 bg-[#0F151E]">
+              <tr className="border-b border-[#1E2B3A] text-[11px] uppercase text-slate-400">
+                <th className="px-3 py-2">Timestamp</th>
+                <th className="px-3 py-2">OS User</th>
+                <th className="px-3 py-2">Action</th>
+                <th className="px-3 py-2">Details</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1E2B3A]/70 font-mono-tabular text-[11px]">
+              {filteredAudits.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="px-4 py-6 text-center font-sans text-slate-400">
+                    No audit log entries recorded yet.
+                  </td>
+                </tr>
+              ) : (
+                filteredAudits.map((entry) => (
+                  <tr key={entry.audit_id} className="hover:bg-[#121923]">
+                    <td className="whitespace-nowrap px-3 py-2 text-slate-400">
+                      {formatDateTimeNs(entry.timestamp_ns)}
+                    </td>
+                    <td className="px-3 py-2 text-slate-300">{entry.os_user}</td>
+                    <td className="px-3 py-2 text-cyan-300">{entry.action}</td>
+                    <td className="max-w-xl truncate px-3 py-2 text-slate-400">
+                      {JSON.stringify(entry.details_json)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
