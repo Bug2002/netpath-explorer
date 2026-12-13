@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::decoder::DissectedFrame;
 use crate::model::{
-    Confidence, Direction, DnsEvent, FlowRecord, HttpRequest, PacketRecord, PrivacyMode,
-    ProcessRecord, SocketSnapshot, TlsSession,
+    Confidence, Direction, DnsEvent, FlowRecord, HttpRequest, L2DiscoveryEvent, PacketRecord,
+    PrivacyMode, ProcessRecord, SocketSnapshot, TlsSession,
 };
 use crate::privacy::sanitize_http_path;
 
@@ -70,6 +70,9 @@ pub struct CorrelatedOutput {
     pub tls_session: Option<TlsSession>,
     /// Privacy-sanitized HTTP/1.x request record, if HTTP.
     pub http_request: Option<HttpRequest>,
+    /// Passive LLDP/CDP switch/AP discovery event decoded from this frame, if any.
+    #[serde(default)]
+    pub l2_discovery: Option<L2DiscoveryEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -547,12 +550,39 @@ impl FlowCorrelator {
             (None, None)
         };
 
-        let confidence = flow_record
-            .as_ref()
-            .map_or(Confidence::Unknown, |f| f.attribution_confidence);
+        let packet_id = Uuid::new_v4().to_string();
+        let l2_discovery = frame.l2_discovery.as_ref().map(|parsed| L2DiscoveryEvent {
+            event_id: Uuid::new_v4().to_string(),
+            session_id: self.session_id.clone(),
+            packet_id: packet_id.clone(),
+            interface_name: interface_name.to_string(),
+            protocol: parsed.protocol,
+            src_mac: frame
+                .src_mac
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string()),
+            chassis_id: parsed.chassis_id.clone(),
+            system_name: parsed.system_name.clone(),
+            system_description: parsed.system_description.clone(),
+            port_id: parsed.port_id.clone(),
+            port_description: parsed.port_description.clone(),
+            management_ip: parsed.management_ip.clone(),
+            native_vlan: parsed.native_vlan,
+            capabilities: parsed.capabilities.clone(),
+            observed_at_ns: timestamp_ns,
+            confidence: Confidence::Verified,
+        });
+
+        let confidence = if let Some(f) = flow_record.as_ref() {
+            f.attribution_confidence
+        } else if l2_discovery.is_some() {
+            Confidence::Verified
+        } else {
+            Confidence::Unknown
+        };
 
         let packet = PacketRecord {
-            packet_id: Uuid::new_v4().to_string(),
+            packet_id,
             session_id: self.session_id.clone(),
             flow_id: flow_record.as_ref().map(|f| f.flow_id.clone()),
             pcap_file: pcap_file.to_string(),
@@ -587,6 +617,7 @@ impl FlowCorrelator {
             dns_event,
             tls_session,
             http_request,
+            l2_discovery,
         }
     }
 
@@ -3531,5 +3562,62 @@ mod tests {
             "npcap",
         );
         assert_eq!(out_tso2.flow.unwrap().retransmits, 1);
+    }
+
+    #[test]
+    fn correlator_emits_l2_discovery_event_for_lldp_packet() {
+        let mut correlator = FlowCorrelator::new("sess-l2".to_string(), PrivacyMode::MetadataFirst);
+        let lldp_frame = DissectedFrame {
+            l4_end_offset: 14,
+            direction: Direction::Ingress,
+            src_mac: Some("00:11:22:33:44:55".to_string()),
+            dst_mac: Some("01:80:c2:00:00:0e".to_string()),
+            src_ip: None,
+            dst_ip: None,
+            src_port: None,
+            dst_port: None,
+            l4_protocol: "LLDP".to_string(),
+            app_protocol: Some("LLDP".to_string()),
+            tcp_flags: None,
+            seq_num: None,
+            ack_num: None,
+            payload_offset: 14,
+            wire_payload_len: None,
+            payload_sha256: None,
+            summary: "LLDP switch-1 (Gi1/0/1)".to_string(),
+            layers: Default::default(),
+            dns: None,
+            tls: None,
+            http: None,
+            l2_discovery: Some(crate::model::ParsedL2Discovery {
+                protocol: crate::model::L2DiscoveryProtocol::Lldp,
+                chassis_id: Some("00:11:22:33:44:55".to_string()),
+                system_name: Some("switch-1".to_string()),
+                system_description: None,
+                port_id: Some("Gi1/0/1".to_string()),
+                port_description: None,
+                management_ip: Some("10.0.0.2".to_string()),
+                native_vlan: Some(10),
+                capabilities: vec!["Bridge".to_string()],
+            }),
+        };
+
+        let out = correlator.ingest_packet(
+            "Ethernet",
+            1_000,
+            60,
+            60,
+            &lldp_frame,
+            "cap.pcapng",
+            1,
+            60,
+            "npcap",
+        );
+        assert!(out.flow.is_none());
+        let l2 = out.l2_discovery.expect("expected L2DiscoveryEvent");
+        assert_eq!(l2.system_name.as_deref(), Some("switch-1"));
+        assert_eq!(l2.port_id.as_deref(), Some("Gi1/0/1"));
+        assert_eq!(l2.native_vlan, Some(10));
+        assert_eq!(l2.session_id, "sess-l2");
     }
 }

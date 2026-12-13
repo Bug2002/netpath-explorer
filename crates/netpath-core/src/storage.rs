@@ -3184,6 +3184,7 @@ mod tests {
             dns_event: None,
             tls_session: None,
             http_request: None,
+            l2_discovery: None,
         };
 
         let batch = vec![
@@ -3289,6 +3290,7 @@ mod tests {
                 dns_event: None,
                 tls_session: None,
                 http_request: None,
+                l2_discovery: None,
             };
             let batch = [mk(1), mk(2)];
             writer
@@ -3379,6 +3381,7 @@ mod tests {
                 dns_event: None,
                 tls_session: None,
                 http_request: None,
+                l2_discovery: None,
             }
         };
 

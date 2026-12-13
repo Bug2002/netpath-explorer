@@ -8,7 +8,10 @@ use etherparse::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::model::{DecodedLayers, Direction, LayerField, LinkType, ProtocolLayer};
+use crate::model::{
+    DecodedLayers, Direction, L2DiscoveryProtocol, LayerField, LinkType, ParsedL2Discovery,
+    ProtocolLayer,
+};
 
 /// Parsed DNS query or response metadata extracted in RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +108,9 @@ pub struct DissectedFrame {
     pub tls: Option<ParsedTls>,
     /// Extracted HTTP/1.x metadata, if HTTP/1.x.
     pub http: Option<ParsedHttp>,
+    /// Extracted LLDP or CDP link-layer neighbor discovery payload, if present.
+    #[serde(default)]
+    pub l2_discovery: Option<ParsedL2Discovery>,
 }
 
 /// Dissects a raw packet frame across L2–L7 without panicking on malformed or truncated inputs.
@@ -216,6 +222,7 @@ pub fn dissect_frame(
         dns: state.dns,
         tls: state.tls,
         http: state.http,
+        l2_discovery: state.l2_discovery,
     }
 }
 
@@ -239,6 +246,7 @@ struct DissectState {
     dns: Option<ParsedDns>,
     tls: Option<ParsedTls>,
     http: Option<ParsedHttp>,
+    l2_discovery: Option<ParsedL2Discovery>,
 }
 
 impl DissectState {
@@ -263,6 +271,7 @@ impl DissectState {
             dns: None,
             tls: None,
             http: None,
+            l2_discovery: None,
         }
     }
 }
@@ -551,12 +560,21 @@ fn decode_from_lax_sliced(
             });
         }
         None => {
+            let l2_end = state.layers.l2_end_offset;
             if let Some(ether_payload) = sliced.ether_payload() {
-                state.l4_protocol = format!("EtherType(0x{:04x})", ether_payload.ether_type.0);
+                if ether_payload.ether_type.0 == 0x88cc {
+                    decode_lldp_payload(l2_end, ether_payload.payload, state);
+                } else if is_cdp_snap_frame(raw, l2_end) {
+                    decode_cdp_payload(raw, l2_end, state);
+                } else {
+                    state.l4_protocol = format!("EtherType(0x{:04x})", ether_payload.ether_type.0);
+                }
+            } else if is_cdp_snap_frame(raw, l2_end) {
+                decode_cdp_payload(raw, l2_end, state);
             } else {
                 state.l4_protocol = "Ethernet".to_string();
             }
-            if sliced.stop_err.is_some() {
+            if sliced.stop_err.is_some() && state.l2_discovery.is_none() {
                 state.summary = format!("Malformed L3 header ({} bytes)", raw.len());
             }
         }
@@ -1491,6 +1509,362 @@ fn record_icmp_layer(
     });
 }
 
+fn is_cdp_snap_frame(raw: &[u8], l2_end: usize) -> bool {
+    const CDP_SNAP_HEADER: [u8; 8] = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x0c, 0x20, 0x00];
+    if l2_end < 14 || raw.len() < l2_end + CDP_SNAP_HEADER.len() {
+        return false;
+    }
+    let dot3_len = u16::from_be_bytes([raw[l2_end - 2], raw[l2_end - 1]]);
+    dot3_len <= 1500 && raw[l2_end..l2_end + CDP_SNAP_HEADER.len()] == CDP_SNAP_HEADER
+}
+
+fn decode_lldp_payload(l2_end: usize, payload: &[u8], state: &mut DissectState) {
+    state.l4_protocol = "LLDP".to_string();
+    state.app_protocol = Some("LLDP".to_string());
+    state.layers.l4_protocol = Some("LLDP".to_string());
+    state.layers.l4_end_offset = l2_end.saturating_add(payload.len());
+
+    let mut chassis_id: Option<String> = None;
+    let mut port_id: Option<String> = None;
+    let mut port_description: Option<String> = None;
+    let mut system_name: Option<String> = None;
+    let mut system_description: Option<String> = None;
+    let mut management_ip: Option<String> = None;
+    let mut native_vlan: Option<u16> = None;
+    let mut capabilities = Vec::new();
+    let mut fields = Vec::new();
+
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    while cursor + 2 <= payload.len() && count < 128 {
+        count += 1;
+        let hdr = u16::from_be_bytes([payload[cursor], payload[cursor + 1]]);
+        let tlv_type = (hdr >> 9) as u8;
+        let tlv_len = (hdr & 0x01ff) as usize;
+        cursor += 2;
+        if tlv_type == 0 {
+            break;
+        }
+        if cursor + tlv_len > payload.len() {
+            break;
+        }
+        let val = &payload[cursor..cursor + tlv_len];
+        cursor += tlv_len;
+
+        match tlv_type {
+            1 if !val.is_empty() => {
+                chassis_id = decode_lldp_typed_id(val[0], &val[1..]);
+                if let Some(ref cid) = chassis_id {
+                    push_layer_field(&mut fields, "Chassis ID", cid);
+                }
+            }
+            2 if !val.is_empty() => {
+                port_id = decode_lldp_typed_id(val[0], &val[1..]);
+                if let Some(ref pid) = port_id {
+                    push_layer_field(&mut fields, "Port ID", pid);
+                }
+            }
+            3 if val.len() >= 2 => {
+                let ttl = u16::from_be_bytes([val[0], val[1]]);
+                push_layer_field(&mut fields, "TTL", &format!("{ttl}s"));
+            }
+            4 => {
+                port_description = decode_clean_utf8(val);
+                if let Some(ref desc) = port_description {
+                    push_layer_field(&mut fields, "Port Description", desc);
+                }
+            }
+            5 => {
+                system_name = decode_clean_utf8(val);
+                if let Some(ref name) = system_name {
+                    push_layer_field(&mut fields, "System Name", name);
+                }
+            }
+            6 => {
+                system_description = decode_clean_utf8(val);
+                if let Some(ref sdesc) = system_description {
+                    push_layer_field(&mut fields, "System Description", sdesc);
+                }
+            }
+            7 if val.len() >= 4 => {
+                let supported = u16::from_be_bytes([val[0], val[1]]);
+                let enabled = u16::from_be_bytes([val[2], val[3]]);
+                let bits = if enabled != 0 { enabled } else { supported };
+                capabilities = decode_lldp_capabilities(bits);
+                if !capabilities.is_empty() {
+                    push_layer_field(&mut fields, "Capabilities", &capabilities.join(", "));
+                }
+            }
+            8 if val.len() >= 2 => {
+                let addr_str_len = val[0] as usize;
+                if addr_str_len >= 2 && addr_str_len < val.len() {
+                    let iana_af = val[1];
+                    let addr_bytes = &val[2..1 + addr_str_len];
+                    let parsed_ip = match (iana_af, addr_bytes.len()) {
+                        (1, 4) | (2, 16) => format_arp_ip(addr_bytes),
+                        _ => None,
+                    };
+                    if let Some(ip) = parsed_ip {
+                        push_layer_field(&mut fields, "Management IP", &ip);
+                        if management_ip.is_none() {
+                            management_ip = Some(ip);
+                        }
+                    }
+                }
+            }
+            // IEEE 802.1 OUI 00:80:c2, Subtype 1 = Port VLAN ID (PVID)
+            127 if val.len() >= 6 && val[0..3] == [0x00, 0x80, 0xc2] && val[3] == 1 => {
+                let pvid = u16::from_be_bytes([val[4], val[5]]);
+                native_vlan = Some(pvid);
+                push_layer_field(&mut fields, "Port VLAN ID", &pvid.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let summary_label = format!(
+        "LLDP {} ({})",
+        system_name
+            .as_deref()
+            .or(chassis_id.as_deref())
+            .unwrap_or("Unknown"),
+        port_id.as_deref().unwrap_or("Unknown Port")
+    );
+    state.summary = summary_label.clone();
+    state.layers.layers.push(ProtocolLayer {
+        layer_name: "LLDP".to_string(),
+        summary: summary_label,
+        byte_range: Some((l2_end, l2_end.saturating_add(payload.len()))),
+        fields,
+    });
+    state.l2_discovery = Some(ParsedL2Discovery {
+        protocol: L2DiscoveryProtocol::Lldp,
+        chassis_id,
+        system_name,
+        system_description,
+        port_id,
+        port_description,
+        management_ip,
+        native_vlan,
+        capabilities,
+    });
+}
+
+fn decode_cdp_payload(raw: &[u8], l2_end: usize, state: &mut DissectState) {
+    let dot3_len = u16::from_be_bytes([raw[l2_end - 2], raw[l2_end - 1]]) as usize;
+    let payload_end = l2_end.saturating_add(dot3_len).min(raw.len());
+    let cdp_start = l2_end + 8; // skip LLC + SNAP (8 bytes)
+
+    state.l4_protocol = "CDP".to_string();
+    state.app_protocol = Some("CDP".to_string());
+    state.layers.l4_protocol = Some("CDP".to_string());
+    state.layers.l4_end_offset = payload_end;
+
+    if payload_end < cdp_start + 4 {
+        state.summary = "Truncated CDP frame".to_string();
+        return;
+    }
+
+    let body = &raw[cdp_start..payload_end];
+    let version = body[0];
+    let ttl = body[1];
+
+    let mut system_name: Option<String> = None;
+    let mut system_description: Option<String> = None;
+    let mut platform: Option<String> = None;
+    let mut port_id: Option<String> = None;
+    let mut management_ip: Option<String> = None;
+    let mut native_vlan: Option<u16> = None;
+    let mut capabilities = Vec::new();
+    let mut fields = vec![
+        LayerField {
+            name: "Version".to_string(),
+            value: version.to_string(),
+        },
+        LayerField {
+            name: "Holdtime TTL".to_string(),
+            value: format!("{ttl}s"),
+        },
+    ];
+
+    let mut cursor = 4usize; // skip version, ttl, 2-byte checksum
+    let mut count = 0usize;
+    while cursor + 4 <= body.len() && count < 128 {
+        count += 1;
+        let tlv_type = u16::from_be_bytes([body[cursor], body[cursor + 1]]);
+        let tlv_len = u16::from_be_bytes([body[cursor + 2], body[cursor + 3]]) as usize;
+        if tlv_len < 4 || cursor + tlv_len > body.len() {
+            break;
+        }
+        let val = &body[cursor + 4..cursor + tlv_len];
+        cursor += tlv_len;
+
+        match tlv_type {
+            0x0001 => {
+                system_name = decode_clean_utf8(val);
+                if let Some(ref id) = system_name {
+                    push_layer_field(&mut fields, "Device ID", id);
+                }
+            }
+            0x0002 if val.len() >= 4 => {
+                let addr_count = u32::from_be_bytes([val[0], val[1], val[2], val[3]]).min(16);
+                let mut pos = 4usize;
+                for _ in 0..addr_count {
+                    if pos + 2 > val.len() {
+                        break;
+                    }
+                    let proto_type = val[pos];
+                    let proto_len = val[pos + 1] as usize;
+                    pos += 2;
+                    if pos + proto_len + 2 > val.len() {
+                        break;
+                    }
+                    let proto = &val[pos..pos + proto_len];
+                    pos += proto_len;
+                    let addr_len = u16::from_be_bytes([val[pos], val[pos + 1]]) as usize;
+                    pos += 2;
+                    if pos + addr_len > val.len() {
+                        break;
+                    }
+                    let addr_bytes = &val[pos..pos + addr_len];
+                    pos += addr_len;
+                    if proto_type == 1 && proto == [0xcc] {
+                        if let Some(ip) = format_arp_ip(addr_bytes) {
+                            push_layer_field(&mut fields, "Management IP", &ip);
+                            if management_ip.is_none() {
+                                management_ip = Some(ip);
+                            }
+                        }
+                    }
+                }
+            }
+            0x0003 => {
+                port_id = decode_clean_utf8(val);
+                if let Some(ref pid) = port_id {
+                    push_layer_field(&mut fields, "Port ID", pid);
+                }
+            }
+            0x0004 if val.len() >= 4 => {
+                let bits = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                capabilities = decode_cdp_capabilities(bits);
+                if !capabilities.is_empty() {
+                    push_layer_field(&mut fields, "Capabilities", &capabilities.join(", "));
+                }
+            }
+            0x0005 => {
+                system_description = decode_clean_utf8(val);
+                if let Some(ref sw) = system_description {
+                    push_layer_field(&mut fields, "Software Version", sw);
+                }
+            }
+            0x0006 => {
+                platform = decode_clean_utf8(val);
+                if let Some(ref plat) = platform {
+                    push_layer_field(&mut fields, "Platform", plat);
+                }
+            }
+            0x000a if val.len() >= 2 => {
+                let vlan = u16::from_be_bytes([val[0], val[1]]);
+                native_vlan = Some(vlan);
+                push_layer_field(&mut fields, "Native VLAN", &vlan.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let final_desc = system_description.or(platform);
+    let summary_label = format!(
+        "CDP {} ({})",
+        system_name.as_deref().unwrap_or("Unknown"),
+        port_id.as_deref().unwrap_or("Unknown Port")
+    );
+    state.summary = summary_label.clone();
+    state.layers.layers.push(ProtocolLayer {
+        layer_name: "CDP".to_string(),
+        summary: summary_label,
+        byte_range: Some((cdp_start, payload_end)),
+        fields,
+    });
+    state.l2_discovery = Some(ParsedL2Discovery {
+        protocol: L2DiscoveryProtocol::Cdp,
+        chassis_id: state.src_mac.clone(),
+        system_name,
+        system_description: final_desc,
+        port_id,
+        port_description: None,
+        management_ip,
+        native_vlan,
+        capabilities,
+    });
+}
+
+fn decode_lldp_typed_id(subtype: u8, bytes: &[u8]) -> Option<String> {
+    match subtype {
+        // MAC address (subtype 4 for Chassis ID, subtype 3 for Port ID; accept any 6-byte MAC subtype matching standard IEEE formats)
+        3 | 4 if bytes.len() == 6 => Some(format_mac([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+        ])),
+        5 if bytes.len() >= 2 => match (bytes[0], bytes.len() - 1) {
+            (1, 4) | (2, 16) => format_arp_ip(&bytes[1..]),
+            _ => decode_clean_utf8(bytes),
+        },
+        _ => decode_clean_utf8(bytes),
+    }
+}
+
+fn decode_clean_utf8(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes)
+        .trim_matches(char::from(0))
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn decode_lldp_capabilities(bits: u16) -> Vec<String> {
+    let table = [
+        (0x0002, "Repeater"),
+        (0x0004, "Bridge"),
+        (0x0008, "WLAN Access Point"),
+        (0x0010, "Router"),
+        (0x0020, "Telephone"),
+        (0x0040, "DOCSIS Cable"),
+        (0x0080, "Station Only"),
+    ];
+    table
+        .into_iter()
+        .filter(|(mask, _)| (bits & mask) != 0)
+        .map(|(_, label)| label.to_string())
+        .collect()
+}
+
+fn decode_cdp_capabilities(bits: u32) -> Vec<String> {
+    let table = [
+        (0x0001, "Router"),
+        (0x0002, "Transparent Bridge"),
+        (0x0004, "Source Route Bridge"),
+        (0x0008, "Switch"),
+        (0x0010, "Host"),
+        (0x0020, "IGMP Capable"),
+        (0x0040, "Repeater"),
+    ];
+    table
+        .into_iter()
+        .filter(|(mask, _)| (bits & mask) != 0)
+        .map(|(_, label)| label.to_string())
+        .collect()
+}
+
+fn push_layer_field(fields: &mut Vec<LayerField>, name: &str, value: &str) {
+    fields.push(LayerField {
+        name: name.to_string(),
+        value: value.to_string(),
+    });
+}
+
 fn ip_number_label(num: IpNumber) -> String {
     match num {
         IpNumber::TCP => "TCP".to_string(),
@@ -2229,5 +2603,96 @@ mod tests {
         let tso_frame = dissect_frame(LinkType::Ethernet, &tso_raw, &[], &[]);
         assert_eq!(tso_frame.wire_payload_len, None);
         assert!(tso_frame.payload_sha256.is_some());
+    }
+
+    fn build_lldp_tlv(tlv_type: u8, value: &[u8]) -> Vec<u8> {
+        let header = ((u16::from(tlv_type) & 0x7f) << 9) | (value.len() as u16 & 0x01ff);
+        let mut out = Vec::with_capacity(2 + value.len());
+        out.extend_from_slice(&header.to_be_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn build_cdp_tlv(tlv_type: u16, value: &[u8]) -> Vec<u8> {
+        let len = (4 + value.len()) as u16;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&tlv_type.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn dissect_lldp_and_cdp_frames_and_reject_truncated_malformed_tlvs() {
+        // 1. Valid LLDP frame (EtherType 0x88cc)
+        let mut lldpdu = Vec::new();
+        lldpdu.extend_from_slice(&build_lldp_tlv(1, &[4, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55])); // Chassis MAC
+        lldpdu.extend_from_slice(&build_lldp_tlv(2, b"\x05Gi1/0/12")); // Port ID (interface name)
+        lldpdu.extend_from_slice(&build_lldp_tlv(3, &120u16.to_be_bytes())); // TTL
+        lldpdu.extend_from_slice(&build_lldp_tlv(5, b"edge-sw-01")); // System Name
+        lldpdu.extend_from_slice(&build_lldp_tlv(7, &[0x00, 0x14, 0x00, 0x04])); // Cap: Bridge enabled
+        // Management Address: addr_len=5 (AF=1 + IPv4 10.10.0.5), if_subtype=2, if_num=1, oid_len=0
+        lldpdu.extend_from_slice(&build_lldp_tlv(8, &[5, 1, 10, 10, 0, 5, 2, 0, 0, 0, 1, 0]));
+        // IEEE 802.1 OUI 00:80:c2 subtype 1 PVID = 42
+        lldpdu.extend_from_slice(&build_lldp_tlv(127, &[0x00, 0x80, 0xc2, 0x01, 0x00, 42]));
+        lldpdu.extend_from_slice(&build_lldp_tlv(0, &[])); // End of LLDPDU
+
+        let mut lldp_raw = Vec::new();
+        lldp_raw.extend_from_slice(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e]); // LLDP multicast dst
+        lldp_raw.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]); // Switch src MAC
+        lldp_raw.extend_from_slice(&0x88ccu16.to_be_bytes());
+        lldp_raw.extend_from_slice(&lldpdu);
+
+        let lldp_frame = dissect_frame(LinkType::Ethernet, &lldp_raw, &[], &[]);
+        assert_eq!(lldp_frame.l4_protocol, "LLDP");
+        assert_eq!(lldp_frame.app_protocol.as_deref(), Some("LLDP"));
+        let l2 = lldp_frame.l2_discovery.expect("expected ParsedL2Discovery for LLDP");
+        assert_eq!(l2.chassis_id.as_deref(), Some("00:11:22:33:44:55"));
+        assert_eq!(l2.port_id.as_deref(), Some("Gi1/0/12"));
+        assert_eq!(l2.system_name.as_deref(), Some("edge-sw-01"));
+        assert_eq!(l2.management_ip.as_deref(), Some("10.10.0.5"));
+        assert_eq!(l2.native_vlan, Some(42));
+        assert!(l2.capabilities.iter().any(|c| c == "Bridge"));
+        assert!(lldp_frame.layers.layers.iter().any(|l| l.layer_name == "LLDP"));
+
+        // 2. Valid CDP frame (802.3 length + LLC AA:AA:03 + SNAP 00:00:0c 20:00)
+        let mut cdp_body = Vec::new();
+        cdp_body.extend_from_slice(&[2, 180, 0x00, 0x00]); // version=2, ttl=180, checksum
+        cdp_body.extend_from_slice(&build_cdp_tlv(0x0001, b"core-cisco-sw"));
+        // Addresses TLV: count=1, proto_type=1, proto_len=1, proto=0xcc(IP), addr_len=4, addr=172.16.1.10
+        cdp_body.extend_from_slice(&build_cdp_tlv(0x0002, &[0, 0, 0, 1, 1, 1, 0xcc, 0, 4, 172, 16, 1, 10]));
+        cdp_body.extend_from_slice(&build_cdp_tlv(0x0003, b"GigabitEthernet0/1"));
+        cdp_body.extend_from_slice(&build_cdp_tlv(0x0004, &0x0000_0008u32.to_be_bytes())); // Switch
+        cdp_body.extend_from_slice(&build_cdp_tlv(0x0006, b"cisco WS-C2960X"));
+        cdp_body.extend_from_slice(&build_cdp_tlv(0x000a, &99u16.to_be_bytes()));
+
+        let llc_snap = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x0c, 0x20, 0x00];
+        let dot3_len = (llc_snap.len() + cdp_body.len()) as u16;
+        let mut cdp_raw = Vec::new();
+        cdp_raw.extend_from_slice(&[0x01, 0x00, 0x0c, 0xcc, 0xcc, 0xcc]); // CDP multicast dst
+        cdp_raw.extend_from_slice(&[0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]); // Src MAC
+        cdp_raw.extend_from_slice(&dot3_len.to_be_bytes());
+        cdp_raw.extend_from_slice(&llc_snap);
+        cdp_raw.extend_from_slice(&cdp_body);
+
+        let cdp_frame = dissect_frame(LinkType::Ethernet, &cdp_raw, &[], &[]);
+        assert_eq!(cdp_frame.l4_protocol, "CDP");
+        let cdp_l2 = cdp_frame.l2_discovery.expect("expected ParsedL2Discovery for CDP");
+        assert_eq!(cdp_l2.system_name.as_deref(), Some("core-cisco-sw"));
+        assert_eq!(cdp_l2.port_id.as_deref(), Some("GigabitEthernet0/1"));
+        assert_eq!(cdp_l2.management_ip.as_deref(), Some("172.16.1.10"));
+        assert_eq!(cdp_l2.native_vlan, Some(99));
+        assert!(cdp_frame.layers.layers.iter().any(|l| l.layer_name == "CDP"));
+
+        // 3. Review Focus: malformed 0-length looping non-End LLDP TLV & short CDP TLV (<4) never panic/loop
+        let mut bad_lldp = lldp_raw[..14].to_vec();
+        bad_lldp.extend_from_slice(&[0x02, 0x00, 0x04, 0x00, 0x02, 0x00]); // type=1 len=0 repeating
+        let bad_lldp_res = dissect_frame(LinkType::Ethernet, &bad_lldp, &[], &[]);
+        assert_eq!(bad_lldp_res.l4_protocol, "LLDP");
+
+        let mut bad_cdp = cdp_raw[..26].to_vec();
+        bad_cdp.extend_from_slice(&[0x00, 0x01, 0x00, 0x02]); // len=2 (< 4!) invalid TLV
+        let bad_cdp_res = dissect_frame(LinkType::Ethernet, &bad_cdp, &[], &[]);
+        assert_eq!(bad_cdp_res.l4_protocol, "CDP");
     }
 }
