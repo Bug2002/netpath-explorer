@@ -12,6 +12,7 @@ import {
   ComponentIdentityPanel,
   type InspectedEntity,
 } from "./ComponentIdentityPanel";
+import { formatSpeedBps } from "../utils/format";
 
 interface TopologyDiagramViewProps {
   topology: TopologyGraph | null;
@@ -25,14 +26,17 @@ interface TopologyDiagramViewProps {
 const ROLE_TIER: Record<DeviceType, number> = {
   local_host: 0,
   adapter: 1,
-  gateway: 2,
+  switch: 2,
+  access_point: 2,
   lan_neighbor: 2,
-  router: 3,
-  internet_exchange: 4,
-  transit_hop: 4,
-  unknown: 4,
-  cdn_edge: 5,
-  cloud_server: 5,
+  firewall: 3,
+  gateway: 3,
+  router: 4,
+  internet_exchange: 5,
+  transit_hop: 5,
+  unknown: 5,
+  cdn_edge: 6,
+  cloud_server: 6,
 };
 
 function nodeAccent(device: Device): { fill: string; stroke: string; text: string } {
@@ -41,6 +45,12 @@ function nodeAccent(device: Device): { fill: string; stroke: string; text: strin
       return { fill: "#12263A", stroke: "#38BDF8", text: "#E0F2FE" };
     case "adapter":
       return { fill: "#132A2E", stroke: "#22D3EE", text: "#CFFAFE" };
+    case "switch":
+      return { fill: "#102C2E", stroke: "#14B8A6", text: "#CCFBF1" };
+    case "access_point":
+      return { fill: "#1E1B3A", stroke: "#818CF8", text: "#E0E7FF" };
+    case "firewall":
+      return { fill: "#33171B", stroke: "#FB7185", text: "#FFE4E6" };
     case "gateway":
       return { fill: "#282210", stroke: "#F59E0B", text: "#FEF3C7" };
     case "internet_exchange":
@@ -237,6 +247,24 @@ export function TopologyDiagramView({
                 const color = edgeColor(link);
                 const midLabelX = (p1.x + p2.x) / 2;
                 const midLabelY = (p1.y + p2.y) / 2 - 6;
+                const portPart =
+                  link.src_port && link.dst_port
+                    ? `${link.src_port} <-> ${link.dst_port}`
+                    : link.src_port ?? link.dst_port ?? null;
+                const vlanPart =
+                  link.vlan_id !== null && link.vlan_id !== undefined
+                    ? `VLAN ${link.vlan_id}`
+                    : null;
+                const speedPart = link.speed_bps ? formatSpeedBps(link.speed_bps) : null;
+                const detailParts = [portPart, vlanPart, speedPart].filter(Boolean);
+                const edgeLabel =
+                  detailParts.length > 0
+                    ? detailParts.join(" · ")
+                    : link.cable_name
+                      ? "Est. Cable"
+                      : link.rtt_ms !== null
+                        ? `${link.rtt_ms.toFixed(1)}ms`
+                        : "";
 
                 return (
                   <g key={link.link_id}>
@@ -248,7 +276,7 @@ export function TopologyDiagramView({
                       strokeWidth={link.estimated ? 1.6 : 2}
                       strokeDasharray={link.estimated || link.status === "unknown" ? "5 4" : undefined}
                     />
-                    {(link.rtt_ms !== null || link.cable_name) && (
+                    {edgeLabel && (
                       <text
                         x={midLabelX}
                         y={midLabelY}
@@ -257,11 +285,7 @@ export function TopologyDiagramView({
                         fontSize={9}
                         fontFamily="monospace"
                       >
-                        {link.cable_name
-                          ? "Est. Cable"
-                          : link.rtt_ms !== null
-                            ? `${link.rtt_ms.toFixed(1)}ms`
-                            : ""}
+                        {edgeLabel.slice(0, 38)}
                       </text>
                     )}
                   </g>
@@ -296,7 +320,11 @@ export function TopologyDiagramView({
                       fill={accent.fill}
                       stroke={selected ? "#38BDF8" : accent.stroke}
                       strokeWidth={selected ? 2.4 : 1.4}
-                      strokeDasharray={dev.device_type === "unknown" ? "4 3" : undefined}
+                      strokeDasharray={
+                        dev.device_type === "unknown" || dev.discovery_method === "cmdb_import"
+                          ? "4 3"
+                          : undefined
+                      }
                     />
                     <text
                       x={10}
@@ -325,10 +353,13 @@ export function TopologyDiagramView({
 
         {/* Legend */}
         <div className="flex flex-wrap items-center gap-4 rounded-lg border border-[#1E2B3A] bg-[#0F151E] px-3.5 py-2 text-[11px] text-slate-400">
-          <span className="text-cyan-300">● Physical (Host / NIC / ARP)</span>
+          <span className="text-cyan-300">● Physical (Host / NIC / ARP / L2 Ports)</span>
+          <span className="text-teal-300">● Switch</span>
+          <span className="text-indigo-300">● Access Point</span>
+          <span className="text-rose-300">● Firewall</span>
           <span className="text-emerald-300">● Network (Gateway / Traceroute Hop)</span>
           <span className="text-violet-300">● Service (Observed Flows / SNI)</span>
-          <span className="text-amber-300">┈ Unknown Hop / Estimated Link</span>
+          <span className="text-amber-300">┈ Unknown / Inventory-Only / Estimated</span>
           <span className="text-teal-300">┈ Estimated Submarine Cable</span>
         </div>
       </div>

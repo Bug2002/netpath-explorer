@@ -134,3 +134,32 @@ export function tcpFlagsLabel(flags: number | null): string {
   if (flags & 0x80) names.push("CWR");
   return names.length > 0 ? `${names.join(" ")} (0x${flags.toString(16).padStart(2, "0")})` : `0x${flags.toString(16)}`;
 }
+
+export function formatSpeedBps(bps: number | null | undefined): string {
+  if (bps === null || bps === undefined || bps <= 0) return "Unknown";
+  if (bps >= 1_000_000_000) {
+    const gbps = bps / 1_000_000_000;
+    return Number.isInteger(gbps) ? `${gbps} Gbps` : `${gbps.toFixed(1)} Gbps`;
+  }
+  if (bps >= 1_000_000) {
+    const mbps = bps / 1_000_000;
+    return Number.isInteger(mbps) ? `${mbps} Mbps` : `${mbps.toFixed(1)} Mbps`;
+  }
+  if (bps >= 1_000) {
+    return `${Math.round(bps / 1_000)} Kbps`;
+  }
+  return `${bps} bps`;
+}
+
+export function formatDurationSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || seconds < 0) return "Unknown";
+  const s = Math.floor(seconds);
+  const days = Math.floor(s / 86_400);
+  const hours = Math.floor((s % 86_400) / 3_600);
+  const mins = Math.floor((s % 3_600) / 60);
+  const secs = s % 60;
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}

@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertOctagon,
+  Boxes,
   FileSearch,
   GitFork,
   Globe,
@@ -16,6 +17,7 @@ import { ConnectionsView } from "./components/ConnectionsView";
 import { EvidenceMicroscopeDrawer } from "./components/EvidenceMicroscopeDrawer";
 import { GlobalMapView } from "./components/GlobalMapView";
 import { InfrastructureExplorerView } from "./components/InfrastructureExplorerView";
+import { InventoryView } from "./components/InventoryView";
 import { LiveMonitorView } from "./components/LiveMonitorView";
 import { PacketInspectorView } from "./components/PacketInspectorView";
 import { SettingsAuditView } from "./components/SettingsAuditView";
@@ -31,10 +33,14 @@ import type {
   FlowFilter,
   FlowRecord,
   HostDashboardSnapshot,
+  InventoryAsset,
+  L2DiscoveryEvent,
   LanDiscoverySnapshot,
   PacketFilter,
   PacketRecord,
   RouteTrace,
+  SnmpPollResult,
+  SnmpTargetConfig,
   SocketSnapshot,
   SubmarineCable,
   TopologyGraph,
@@ -44,6 +50,7 @@ type ScreenTab =
   | "monitor"
   | "connections"
   | "infrastructure"
+  | "inventory"
   | "topology"
   | "map"
   | "packets"
@@ -83,6 +90,14 @@ export function App() {
   const [isRefreshingLan, setIsRefreshingLan] = useState(false);
   const [isComparingAtlas, setIsComparingAtlas] = useState(false);
   const [isRefreshingTopology, setIsRefreshingTopology] = useState(false);
+
+  const [l2Discoveries, setL2Discoveries] = useState<L2DiscoveryEvent[]>([]);
+  const [snmpTargets, setSnmpTargets] = useState<SnmpTargetConfig[]>([]);
+  const [inventoryAssets, setInventoryAssets] = useState<InventoryAsset[]>([]);
+  const [lastSnmpPoll, setLastSnmpPoll] = useState<SnmpPollResult | null>(null);
+  const [pollingTargetId, setPollingTargetId] = useState<string | null>(null);
+  const [importingInventory, setImportingInventory] = useState(false);
+  const [savingSnmpTarget, setSavingSnmpTarget] = useState(false);
 
   const effectiveSessionId = selectedSessionId ?? snapshot?.session?.session_id ?? null;
 
@@ -299,8 +314,27 @@ export function App() {
     ]);
     if (lan) setLanSnapshot(lan);
     if (topo) setTopology(topo);
+    setLastSnmpPoll(null);
     await refreshCoreViews();
+    await refreshInventoryState();
   };
+
+  const refreshInventoryState = useCallback(async () => {
+    const [l2, targets, assets, topo] = await Promise.all([
+      netpathApi.listL2Discoveries(effectiveSessionId).catch(() => []),
+      netpathApi.listSnmpTargets().catch(() => []),
+      netpathApi.listInventoryAssets().catch(() => []),
+      netpathApi.getTopology(effectiveSessionId).catch(() => null),
+    ]);
+    setL2Discoveries(l2);
+    setSnmpTargets(targets);
+    setInventoryAssets(assets);
+    if (topo) setTopology(topo);
+  }, [effectiveSessionId]);
+
+  useEffect(() => {
+    void refreshInventoryState();
+  }, [refreshInventoryState, activeTab, sessions.length]);
 
   const refreshStage2Views = useCallback(async () => {
     const [lan, traceList, topo] = await Promise.all([
@@ -385,10 +419,67 @@ export function App() {
     }
   };
 
+  const handleSaveSnmpTarget = async (target: SnmpTargetConfig) => {
+    setSavingSnmpTarget(true);
+    setBannerError(null);
+    try {
+      await netpathApi.saveSnmpTarget(target);
+      await refreshInventoryState();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } finally {
+      setSavingSnmpTarget(false);
+    }
+  };
+
+  const handleDeleteSnmpTarget = async (targetId: string) => {
+    setBannerError(null);
+    try {
+      await netpathApi.deleteSnmpTarget(targetId);
+      if (lastSnmpPoll?.target_id === targetId) {
+        setLastSnmpPoll(null);
+      }
+      await refreshInventoryState();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handlePollSnmpTarget = async (targetId: string) => {
+    setPollingTargetId(targetId);
+    setBannerError(null);
+    try {
+      const res = await netpathApi.pollSnmpTarget(targetId);
+      setLastSnmpPoll(res);
+      await refreshInventoryState();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+      await refreshInventoryState();
+    } finally {
+      setPollingTargetId(null);
+    }
+  };
+
+  const handleImportInventory = async (path: string) => {
+    setImportingInventory(true);
+    setBannerError(null);
+    try {
+      await netpathApi.importInventoryFile(path);
+      await refreshInventoryState();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setImportingInventory(false);
+    }
+  };
+
   const navItems: { id: ScreenTab; label: string; icon: typeof Activity }[] = [
     { id: "monitor", label: "Live Monitor", icon: Activity },
     { id: "connections", label: "Connections", icon: Network },
     { id: "infrastructure", label: "Infrastructure", icon: Radar },
+    { id: "inventory", label: "Inventory", icon: Boxes },
     { id: "topology", label: "Topology Graph", icon: GitFork },
     { id: "map", label: "Global Map", icon: Globe },
     { id: "packets", label: "Packet Inspector", icon: FileSearch },
@@ -500,6 +591,27 @@ export function App() {
               onTraceTarget={(target, port) => handleTraceTarget(target, port, null)}
               onRefreshLan={handleRefreshLan}
               onCompareRipeAtlas={handleCompareRipeAtlas}
+              onEnrichIpOnline={handleEnrichIpOnline}
+            />
+          )}
+
+          {activeTab === "inventory" && (
+            <InventoryView
+              topology={topology}
+              onlineOptIn={settings?.online_enrichment_opt_in ?? false}
+              l2Discoveries={l2Discoveries}
+              snmpTargets={snmpTargets}
+              inventoryAssets={inventoryAssets}
+              lastSnmpPoll={lastSnmpPoll}
+              pollingTargetId={pollingTargetId}
+              importingInventory={importingInventory}
+              savingSnmpTarget={savingSnmpTarget}
+              onSaveSnmpTarget={handleSaveSnmpTarget}
+              onDeleteSnmpTarget={handleDeleteSnmpTarget}
+              onPollSnmpTarget={handlePollSnmpTarget}
+              onImportInventory={handleImportInventory}
+              onRefresh={refreshInventoryState}
+              onTraceIp={(ip) => handleTraceTarget(ip, null, null)}
               onEnrichIpOnline={handleEnrichIpOnline}
             />
           )}

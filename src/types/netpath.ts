@@ -379,6 +379,9 @@ export interface PacketFilter {
 export type DeviceType =
   | "local_host"
   | "adapter"
+  | "switch"
+  | "access_point"
+  | "firewall"
   | "router"
   | "gateway"
   | "lan_neighbor"
@@ -414,6 +417,11 @@ export interface Device {
   asn: number | null;
   as_org: string | null;
   country: string | null;
+  serial_number: string | null;
+  firmware: string | null;
+  site: string | null;
+  rack: string | null;
+  uptime_seconds: number | null;
   discovery_method: string;
   confidence: Confidence;
   first_seen_ns: number;
@@ -426,6 +434,10 @@ export interface LinkRecord {
   layer: TopologyLayer;
   src_device_id: string;
   dst_device_id: string;
+  src_port: string | null;
+  dst_port: string | null;
+  vlan_id: number | null;
+  speed_bps: number | null;
   medium: string | null;
   status: LinkStatus;
   rtt_ms: number | null;
@@ -433,6 +445,84 @@ export interface LinkRecord {
   cable_name: string | null;
   confidence: Confidence;
   source: string;
+}
+
+export type L2DiscoveryProtocol = "lldp" | "cdp";
+
+export interface L2DiscoveryEvent {
+  event_id: string;
+  session_id: string;
+  packet_id: string;
+  interface_name: string;
+  protocol: L2DiscoveryProtocol;
+  src_mac: string;
+  chassis_id: string | null;
+  system_name: string | null;
+  system_description: string | null;
+  port_id: string | null;
+  port_description: string | null;
+  management_ip: string | null;
+  native_vlan: number | null;
+  capabilities: string[];
+  observed_at_ns: number;
+  confidence: Confidence;
+}
+
+export interface DeviceInterface {
+  interface_key: string;
+  device_id: string;
+  if_index: number;
+  name: string;
+  description: string | null;
+  mac_address: string | null;
+  speed_bps: number | null;
+  admin_status: string;
+  oper_status: string;
+  in_octets: number | null;
+  out_octets: number | null;
+  in_errors: number | null;
+  out_errors: number | null;
+  vlan_id: number | null;
+  duplex: string | null;
+  source: string;
+  confidence: Confidence;
+  observed_at_ns: number;
+}
+
+export interface SnmpTargetConfig {
+  target_id: string;
+  host: string;
+  port: number;
+  community: string;
+  label: string | null;
+  enabled: boolean;
+  timeout_ms: number;
+  last_polled_ns: number | null;
+  last_status: string | null;
+}
+
+export interface SnmpPollResult {
+  target_id: string;
+  device: Device;
+  interfaces: DeviceInterface[];
+  lldp_neighbors: L2DiscoveryEvent[];
+  polled_at_ns: number;
+}
+
+export interface InventoryAsset {
+  asset_id: string;
+  hostname: string | null;
+  ip_address: string | null;
+  mac_address: string | null;
+  device_type: DeviceType | null;
+  vendor: string | null;
+  model: string | null;
+  serial_number: string | null;
+  site: string | null;
+  rack: string | null;
+  owner: string | null;
+  notes: string | null;
+  imported_at_ns: number;
 }
 
 export interface GeoRecord {

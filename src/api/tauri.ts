@@ -8,16 +8,21 @@ import type {
   CaptureErrorEvent,
   CaptureSession,
   CaptureStatsEvent,
+  DeviceInterface,
   FlowEvidence,
   FlowFilter,
   FlowRecord,
   GeoRecord,
   HostDashboardSnapshot,
+  InventoryAsset,
+  L2DiscoveryEvent,
   LanDiscoverySnapshot,
   PacketDetail,
   PacketFilter,
   PacketRecord,
   RouteTrace,
+  SnmpPollResult,
+  SnmpTargetConfig,
   SocketSnapshot,
   SubmarineCable,
   TopologyGraph,
@@ -123,6 +128,38 @@ export const netpathApi = {
 
   getSubmarineCables(): Promise<SubmarineCable[]> {
     return invoke<SubmarineCable[]>("get_submarine_cables");
+  },
+
+  listL2Discoveries(sessionId: string | null = null): Promise<L2DiscoveryEvent[]> {
+    return invoke<L2DiscoveryEvent[]>("list_l2_discoveries", { sessionId });
+  },
+
+  saveSnmpTarget(target: SnmpTargetConfig): Promise<SnmpTargetConfig> {
+    return invoke<SnmpTargetConfig>("save_snmp_target", { target });
+  },
+
+  listSnmpTargets(): Promise<SnmpTargetConfig[]> {
+    return invoke<SnmpTargetConfig[]>("list_snmp_targets");
+  },
+
+  deleteSnmpTarget(targetId: string): Promise<void> {
+    return invoke<void>("delete_snmp_target", { targetId });
+  },
+
+  pollSnmpTarget(targetId: string): Promise<SnmpPollResult> {
+    return invoke<SnmpPollResult>("poll_snmp_target", { targetId });
+  },
+
+  importInventoryFile(path: string): Promise<InventoryAsset[]> {
+    return invoke<InventoryAsset[]>("import_inventory_file", { path });
+  },
+
+  listInventoryAssets(): Promise<InventoryAsset[]> {
+    return invoke<InventoryAsset[]>("list_inventory_assets");
+  },
+
+  listDeviceInterfaces(deviceId: string): Promise<DeviceInterface[]> {
+    return invoke<DeviceInterface[]>("list_device_interfaces", { deviceId });
   },
 
   onCaptureStats(handler: (ev: CaptureStatsEvent) => void): Promise<UnlistenFn> {

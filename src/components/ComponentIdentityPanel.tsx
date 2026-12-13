@@ -1,6 +1,20 @@
-import { Globe, Radar, Server, ShieldAlert, X } from "lucide-react";
-import type { Confidence, Device, GeoRecord, LanNeighbor, RouteHop } from "../types/netpath";
-import { confidenceBadgeClass, formatNullable } from "../utils/format";
+import { useEffect, useState } from "react";
+import { Globe, Network, Radar, Server, ShieldAlert, X } from "lucide-react";
+import { netpathApi } from "../api/tauri";
+import type {
+  Confidence,
+  Device,
+  DeviceInterface,
+  GeoRecord,
+  LanNeighbor,
+  RouteHop,
+} from "../types/netpath";
+import {
+  confidenceBadgeClass,
+  formatDurationSeconds,
+  formatNullable,
+  formatSpeedBps,
+} from "../utils/format";
 
 export type InspectedEntity =
   | { kind: "device"; device: Device }
@@ -44,6 +58,37 @@ export function ComponentIdentityPanel({
   onTraceIp,
   onEnrichOnline,
 }: ComponentIdentityPanelProps) {
+  const [interfaces, setInterfaces] = useState<DeviceInterface[]>([]);
+  const [loadingInterfaces, setLoadingInterfaces] = useState(false);
+  const inspectedDevice = entity?.kind === "device" ? entity.device : null;
+  const inspectedDeviceId = inspectedDevice?.device_id ?? null;
+
+  useEffect(() => {
+    if (!inspectedDeviceId) {
+      setInterfaces([]);
+      setLoadingInterfaces(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingInterfaces(true);
+    netpathApi
+      .listDeviceInterfaces(inspectedDeviceId)
+      .then((rows) => {
+        if (!cancelled) setInterfaces(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setInterfaces([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingInterfaces(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedDeviceId]);
+
   if (!entity) return null;
 
   let title = "Component Identity";
@@ -175,6 +220,120 @@ export function ComponentIdentityPanel({
             <dd className="mt-0.5 text-slate-400">{sourceLabel}</dd>
           </div>
         </dl>
+
+        {inspectedDevice &&
+          (inspectedDevice.model !== null ||
+            inspectedDevice.serial_number !== null ||
+            inspectedDevice.firmware !== null ||
+            inspectedDevice.site !== null ||
+            inspectedDevice.rack !== null ||
+            inspectedDevice.uptime_seconds !== null ||
+            inspectedDevice.device_type === "switch" ||
+            inspectedDevice.device_type === "access_point" ||
+            inspectedDevice.device_type === "firewall" ||
+            inspectedDevice.discovery_method === "cmdb_import" ||
+            inspectedDevice.discovery_method.includes("snmp") ||
+            inspectedDevice.discovery_method.includes("lldp") ||
+            inspectedDevice.discovery_method.includes("cdp")) && (
+            <dl className="grid grid-cols-2 gap-2 rounded-md border border-[#1E2B3A] bg-[#121923] p-2.5 font-mono-tabular">
+              <div>
+                <dt className="font-sans text-[10px] text-slate-500">Model</dt>
+                <dd className="mt-0.5 truncate text-slate-200">
+                  {formatNullable(inspectedDevice.model, "Unknown")}
+                </dd>
+              </div>
+              <div>
+                <dt className="font-sans text-[10px] text-slate-500">Serial Number</dt>
+                <dd className="mt-0.5 truncate text-slate-200">
+                  {formatNullable(inspectedDevice.serial_number, "Unknown")}
+                </dd>
+              </div>
+              <div className="col-span-2">
+                <dt className="font-sans text-[10px] text-slate-500">Firmware / Software</dt>
+                <dd className="mt-0.5 break-words text-slate-300">
+                  {formatNullable(inspectedDevice.firmware, "Unknown")}
+                </dd>
+              </div>
+              <div>
+                <dt className="font-sans text-[10px] text-slate-500">Site / Rack</dt>
+                <dd className="mt-0.5 truncate text-slate-300">
+                  {inspectedDevice.site || inspectedDevice.rack
+                    ? [inspectedDevice.site, inspectedDevice.rack].filter(Boolean).join(" / ")
+                    : "Unknown"}
+                </dd>
+              </div>
+              <div>
+                <dt className="font-sans text-[10px] text-slate-500">Uptime</dt>
+                <dd className="mt-0.5 text-slate-300">
+                  {formatDurationSeconds(inspectedDevice.uptime_seconds)}
+                </dd>
+              </div>
+            </dl>
+          )}
+
+        {inspectedDevice &&
+          (interfaces.length > 0 ||
+            loadingInterfaces ||
+            inspectedDevice.discovery_method.includes("snmp") ||
+            inspectedDevice.device_type === "switch" ||
+            inspectedDevice.device_type === "access_point" ||
+            inspectedDevice.device_type === "firewall") && (
+            <div className="space-y-1.5 rounded-md border border-[#1E2B3A] bg-[#121923] p-2.5">
+              <div className="flex items-center justify-between text-[11px] font-medium text-slate-200">
+                <span className="inline-flex items-center gap-1.5">
+                  <Network className="h-3.5 w-3.5 text-teal-300" />
+                  Interfaces &amp; Ports
+                </span>
+                <span className="font-mono-tabular text-[10px] text-slate-400">
+                  {loadingInterfaces ? "Loading..." : `${interfaces.length}`}
+                </span>
+              </div>
+              {interfaces.length === 0 && !loadingInterfaces ? (
+                <div className="text-[11px] text-slate-400">
+                  No SNMP/L2 port table stored for this device yet.
+                </div>
+              ) : (
+                <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+                  {interfaces.map((iface) => {
+                    const operUp = iface.oper_status.toLowerCase() === "up";
+                    const hasErrors =
+                      (iface.in_errors ?? 0) > 0 || (iface.out_errors ?? 0) > 0;
+                    return (
+                      <div
+                        key={iface.interface_key}
+                        className="rounded border border-[#1E2B3A] bg-[#0B1016] px-2 py-1.5 text-[10px]"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate font-mono-tabular font-semibold text-slate-100">
+                            {iface.name}
+                          </span>
+                          <span
+                            className={`rounded border px-1 py-0.5 uppercase ${
+                              operUp
+                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                : "border-slate-600/40 bg-slate-700/20 text-slate-400"
+                            }`}
+                          >
+                            {iface.oper_status}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap gap-x-2 font-mono-tabular text-slate-400">
+                          <span>{formatSpeedBps(iface.speed_bps)}</span>
+                          <span>VLAN {iface.vlan_id ?? "Unknown"}</span>
+                          <span>{iface.duplex ?? "Duplex Unknown"}</span>
+                        </div>
+                        {hasErrors && (
+                          <div className="mt-0.5 font-mono-tabular text-rose-300">
+                            Errors RX {iface.in_errors ?? 0} / TX {iface.out_errors ?? 0}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
         {/* Geo & Tags */}
         <div className="space-y-1.5 rounded-md border border-[#1E2B3A] bg-[#121923] p-2.5">
