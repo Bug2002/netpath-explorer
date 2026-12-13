@@ -10,6 +10,7 @@ pub mod model;
 pub mod pcap_io;
 pub mod privacy;
 pub mod storage;
+pub mod traceroute;
 pub mod tshark;
 pub mod win_telemetry;
 
