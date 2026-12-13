@@ -26,7 +26,7 @@ use crate::model::{
     PacketReadResult, PacketRecord, PrivacyMode,
 };
 use crate::privacy::sanitize_frame_for_disk;
-use crate::storage::{now_ns, SqliteStore};
+use crate::storage::{now_ns, SqliteStore, SqliteWriteTx};
 
 const IMPORT_BATCH_SIZE: usize = 500;
 const MIN_RING_SEGMENT_BYTES: u64 = 512;
@@ -111,8 +111,7 @@ impl PcapngRingWriter {
             ));
         }
 
-        let dir_path = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir_path)?;
+        let dir_path = normalize_ring_dir(dir.as_ref())?;
 
         let existing = list_segment_files(&dir_path)?;
         let max_seq = existing
@@ -339,7 +338,8 @@ pub fn compute_file_sha256_and_len(path: &Path) -> Result<(String, u64), CoreErr
 
 /// Batch-imports a `.pcap` or `.pcapng` capture file into `store`, dissecting L2–L7 in RAM,
 /// enforcing `privacy_mode` boundaries, anchoring session timestamps to packet timestamps,
-/// recording source SHA-256/length for tamper detection, and writing an `"import_pcap"` audit entry.
+/// recording source SHA-256/length for tamper detection, and writing an `"import_pcap"` audit entry
+/// inside a single atomic SQLite write transaction.
 pub fn import_pcap_file(
     path: &Path,
     store: &SqliteStore,
@@ -350,69 +350,64 @@ pub fn import_pcap_file(
     let format = detect_capture_format(path)?;
     let source_path_str = path.to_string_lossy().into_owned();
     let session_id = Uuid::new_v4().to_string();
+    let fallback_started_ns = now_ns();
 
-    let initial_session = CaptureSession {
-        session_id: session_id.clone(),
-        mode: CaptureMode::PcapImport,
-        adapters: Vec::new(),
-        privacy_mode,
-        source_file_path: Some(source_path_str.clone()),
-        source_file_sha256: Some(sha256.clone()),
-        source_file_len: Some(file_len),
-        started_at_ns: now_ns(),
-        ended_at_ns: None,
-    };
-    store.upsert_session(&initial_session)?;
+    store.with_write_tx(|tx| {
+        let initial_session = CaptureSession {
+            session_id: session_id.clone(),
+            mode: CaptureMode::PcapImport,
+            adapters: Vec::new(),
+            privacy_mode,
+            source_file_path: Some(source_path_str.clone()),
+            source_file_sha256: Some(sha256.clone()),
+            source_file_len: Some(file_len),
+            started_at_ns: fallback_started_ns,
+            ended_at_ns: None,
+        };
+        tx.upsert_session(&initial_session)?;
 
-    let import_res = match format {
-        CaptureFormat::PcapNg => {
-            import_pcapng_inner(path, &source_path_str, &session_id, store, privacy_mode)
-        }
-        CaptureFormat::Pcap => {
-            import_pcap_inner(path, &source_path_str, &session_id, store, privacy_mode)
-        }
-    };
+        let (adapters, min_ts, max_ts, packet_count) = match format {
+            CaptureFormat::PcapNg => {
+                import_pcapng_inner(path, &source_path_str, &session_id, tx, privacy_mode)?
+            }
+            CaptureFormat::Pcap => {
+                import_pcap_inner(path, &source_path_str, &session_id, tx, privacy_mode)?
+            }
+        };
 
-    let (adapters, min_ts, max_ts, packet_count) = match import_res {
-        Ok(stats) => stats,
-        Err(err) => {
-            let _ = store.delete_session(&session_id);
-            return Err(err);
-        }
-    };
+        let started_at_ns = min_ts.unwrap_or(fallback_started_ns);
+        let ended_at_ns = Some(max_ts.unwrap_or(started_at_ns));
 
-    let started_at_ns = min_ts.unwrap_or_else(now_ns);
-    let ended_at_ns = Some(max_ts.unwrap_or(started_at_ns));
+        let final_session = CaptureSession {
+            session_id: session_id.clone(),
+            mode: CaptureMode::PcapImport,
+            adapters,
+            privacy_mode,
+            source_file_path: Some(source_path_str.clone()),
+            source_file_sha256: Some(sha256.clone()),
+            source_file_len: Some(file_len),
+            started_at_ns,
+            ended_at_ns,
+        };
+        tx.upsert_session(&final_session)?;
 
-    let final_session = CaptureSession {
-        session_id: session_id.clone(),
-        mode: CaptureMode::PcapImport,
-        adapters,
-        privacy_mode,
-        source_file_path: Some(source_path_str.clone()),
-        source_file_sha256: Some(sha256.clone()),
-        source_file_len: Some(file_len),
-        started_at_ns,
-        ended_at_ns,
-    };
-    store.upsert_session(&final_session)?;
+        tx.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: os_user.to_string(),
+            action: "import_pcap".to_string(),
+            details_json: serde_json::json!({
+                "session_id": session_id,
+                "source_file_path": source_path_str,
+                "source_file_sha256": sha256,
+                "source_file_len": file_len,
+                "packet_count": packet_count,
+                "privacy_mode": privacy_mode,
+            }),
+        })?;
 
-    store.append_audit(&AuditLogEntry {
-        audit_id: Uuid::new_v4().to_string(),
-        timestamp_ns: now_ns(),
-        os_user: os_user.to_string(),
-        action: "import_pcap".to_string(),
-        details_json: serde_json::json!({
-            "session_id": session_id,
-            "source_file_path": source_path_str,
-            "source_file_sha256": sha256,
-            "source_file_len": file_len,
-            "packet_count": packet_count,
-            "privacy_mode": privacy_mode,
-        }),
-    })?;
-
-    Ok(final_session)
+        Ok(final_session)
+    })
 }
 
 /// Reads stored frame bytes for `packet` from its backing PCAPNG ring segment or verified imported capture.
@@ -484,7 +479,7 @@ fn import_pcapng_inner(
     path: &Path,
     source_path_str: &str,
     session_id: &str,
-    store: &SqliteStore,
+    tx: &mut SqliteWriteTx<'_>,
     privacy_mode: PrivacyMode,
 ) -> Result<ImportSummary, CoreError> {
     let file = File::open(path)?;
@@ -530,7 +525,7 @@ fn import_pcapng_inner(
                     &mut section_ifaces,
                     &mut correlator,
                     &mut batch,
-                    store,
+                    tx,
                     &mut min_ts,
                     &mut max_ts,
                 )?;
@@ -548,7 +543,7 @@ fn import_pcapng_inner(
                     &mut section_ifaces,
                     &mut correlator,
                     &mut batch,
-                    store,
+                    tx,
                     &mut min_ts,
                     &mut max_ts,
                 )?;
@@ -568,7 +563,7 @@ fn import_pcapng_inner(
                     &mut section_ifaces,
                     &mut correlator,
                     &mut batch,
-                    store,
+                    tx,
                     &mut min_ts,
                     &mut max_ts,
                 )?;
@@ -578,7 +573,7 @@ fn import_pcapng_inner(
     }
 
     if !batch.is_empty() {
-        store.flush_batch(&batch, &[])?;
+        tx.flush_batch(&batch, &[])?;
         batch.clear();
     }
 
@@ -601,7 +596,7 @@ fn ingest_imported_packet(
     section_ifaces: &mut [SectionIfaceMeta],
     correlator: &mut FlowCorrelator,
     batch: &mut Vec<CorrelatedOutput>,
-    store: &SqliteStore,
+    tx: &mut SqliteWriteTx<'_>,
     min_ts: &mut Option<i64>,
     max_ts: &mut Option<i64>,
 ) -> Result<(), CoreError> {
@@ -641,7 +636,7 @@ fn ingest_imported_packet(
     batch.push(correlated);
 
     if batch.len() >= IMPORT_BATCH_SIZE {
-        store.flush_batch(batch, &[])?;
+        tx.flush_batch(batch, &[])?;
         batch.clear();
     }
 
@@ -652,7 +647,7 @@ fn import_pcap_inner(
     path: &Path,
     source_path_str: &str,
     session_id: &str,
-    store: &SqliteStore,
+    tx: &mut SqliteWriteTx<'_>,
     privacy_mode: PrivacyMode,
 ) -> Result<ImportSummary, CoreError> {
     let file = File::open(path)?;
@@ -718,13 +713,13 @@ fn import_pcap_inner(
         batch.push(correlated);
 
         if batch.len() >= IMPORT_BATCH_SIZE {
-            store.flush_batch(&batch, &[])?;
+            tx.flush_batch(&batch, &[])?;
             batch.clear();
         }
     }
 
     if !batch.is_empty() {
-        store.flush_batch(&batch, &[])?;
+        tx.flush_batch(&batch, &[])?;
         batch.clear();
     }
 
@@ -925,6 +920,26 @@ fn duration_to_i64_ns(dur: Duration) -> i64 {
     dur.as_nanos().min(i64::MAX as u128) as i64
 }
 
+fn normalize_ring_dir(path: &Path) -> Result<PathBuf, CoreError> {
+    fs::create_dir_all(path)?;
+    let canonical = fs::canonicalize(path)?;
+    Ok(strip_windows_verbatim_prefix(canonical))
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 fn pcap_err<E: std::fmt::Display>(err: E) -> CoreError {
     CoreError::Parse(err.to_string())
 }
@@ -1098,5 +1113,48 @@ mod tests {
 
         drop(writer);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_writer_normalizes_verbatim_and_dot_dir_paths() {
+        let base = std::env::temp_dir().join(format!("netpath_norm_ring_{}", Uuid::new_v4()));
+        let sub = base.join("nested").join(".").join("captures");
+        let canonical = {
+            fs::create_dir_all(&sub).unwrap();
+            fs::canonicalize(&sub).unwrap()
+        };
+        #[cfg(windows)]
+        let input_path = {
+            let raw = canonical.to_string_lossy();
+            if raw.starts_with(r"\\?\") {
+                canonical.clone()
+            } else {
+                PathBuf::from(format!(r"\\?\{raw}"))
+            }
+        };
+        #[cfg(not(windows))]
+        let input_path = sub.clone();
+
+        let mut writer = PcapngRingWriter::new(&input_path, 512, 2).unwrap();
+        let iface = writer.register_interface("Wi-Fi", LinkType::Ethernet).unwrap();
+        let pkt = build_eth_udp(50000, 5353, b"norm-check");
+        let outcome = writer
+            .write_packet(iface, 1_000_000_000, pkt.len() as u32, &pkt)
+            .unwrap();
+
+        assert!(
+            !outcome.file_path.starts_with(r"\\?\"),
+            "file_path must strip Windows verbatim prefix: {}",
+            outcome.file_path
+        );
+        assert!(
+            !outcome.file_path.contains(r"\.\") && !outcome.file_path.contains("/./"),
+            "file_path must normalize dot segments: {}",
+            outcome.file_path
+        );
+        assert!(Path::new(&outcome.file_path).exists());
+
+        drop(writer);
+        let _ = fs::remove_dir_all(&base);
     }
 }

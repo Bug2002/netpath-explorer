@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use netpath_core::{
@@ -874,4 +876,291 @@ fn save_settings_rejects_invalid_zero_bounds() {
         store.save_settings(&bad_snaplen),
         Err(CoreError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn same_length_one_byte_overwrite_triggers_source_missing_or_modified() {
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("pcap")
+        .join("sample_web_tls_retransmit.pcapng");
+    let tmp = TempDirGuard::new("netpath_same_len_tamper");
+    let temp_copy = tmp.path().join("same_len_tamper.pcapng");
+    fs::copy(&fixture_path, &temp_copy).expect("copy fixture");
+
+    let original_len = fs::metadata(&temp_copy).expect("metadata").len();
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
+    let session = import_pcap_file(&temp_copy, &store, PrivacyMode::FullPayload, "Lab")
+        .expect("import copy");
+    let packets = store
+        .list_packets(Some(&session.session_id), &PacketFilter::default())
+        .expect("list packets");
+    let pkt = &packets[0];
+
+    assert!(matches!(
+        read_packet_bytes(pkt, &session),
+        PacketReadResult::Available { .. }
+    ));
+
+    // Flip 1 byte in place without changing file length so SHA-256 mismatch is exercised.
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&temp_copy)
+            .expect("open rw");
+        let offset = original_len - 1;
+        let mut byte = [0u8; 1];
+        f.seek(SeekFrom::Start(offset)).expect("seek");
+        std::io::Read::read_exact(&mut f, &mut byte).expect("read last byte");
+        byte[0] ^= 0xFF;
+        f.seek(SeekFrom::Start(offset)).expect("seek back");
+        f.write_all(&byte).expect("overwrite 1 byte");
+    }
+
+    assert_eq!(
+        fs::metadata(&temp_copy).expect("metadata after").len(),
+        original_len,
+        "file length must remain unchanged"
+    );
+    assert_eq!(
+        read_packet_bytes(pkt, &session),
+        PacketReadResult::SourceMissingOrModified
+    );
+}
+
+#[test]
+fn import_pcap_rejects_corrupt_and_bad_magic_files_atomically() {
+    let tmp = TempDirGuard::new("netpath_bad_pcap");
+    let db_path = tmp.path().join("bad.db");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    let bad_magic = tmp.path().join("bad_magic.pcapng");
+    fs::write(&bad_magic, b"NOT_A_VALID_PCAP_MAGIC_HEADER_1234").expect("write bad magic");
+    assert!(matches!(
+        import_pcap_file(&bad_magic, &store, PrivacyMode::MetadataFirst, "Lab"),
+        Err(CoreError::Parse(_))
+    ));
+
+    let too_short = tmp.path().join("too_short.pcap");
+    fs::write(&too_short, b"\x0a\x0d").expect("write short file");
+    assert!(matches!(
+        import_pcap_file(&too_short, &store, PrivacyMode::MetadataFirst, "Lab"),
+        Err(CoreError::Parse(_))
+    ));
+
+    // Write >500 valid packets (exceeding IMPORT_BATCH_SIZE) followed by truncated corrupt block.
+    let truncated_multi_batch = tmp.path().join("truncated_after_600.pcapng");
+    let mut bytes = Vec::new();
+    {
+        let mut writer = PcapNgWriter::new(&mut bytes).unwrap();
+        writer
+            .write_pcapng_block(InterfaceDescriptionBlock {
+                linktype: DataLink::ETHERNET,
+                snaplen: 65535,
+                options: vec![
+                    InterfaceDescriptionOption::IfName(Cow::Borrowed("Wi-Fi")),
+                    InterfaceDescriptionOption::IfTsResol(InterfaceTsResolution::NANO),
+                ],
+            })
+            .unwrap();
+        let pkt = build_eth_ipv4_tcp(
+            [10, 0, 0, 2],
+            [93, 184, 216, 34],
+            51000,
+            443,
+            1000,
+            None,
+            true,
+            false,
+            &[],
+        );
+        let base_ns = 1_765_560_000_000_000_000u64;
+        for i in 0..600u64 {
+            writer
+                .write_pcapng_block(EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: Duration::from_nanos(base_ns + i * 1_000_000),
+                    original_len: pkt.len() as u32,
+                    data: Cow::Borrowed(&pkt),
+                    options: Vec::new(),
+                })
+                .unwrap();
+        }
+    }
+    bytes.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff]);
+    fs::write(&truncated_multi_batch, &bytes).expect("write truncated multi-batch pcapng");
+
+    assert!(matches!(
+        import_pcap_file(
+            &truncated_multi_batch,
+            &store,
+            PrivacyMode::MetadataFirst,
+            "Lab"
+        ),
+        Err(CoreError::Parse(_))
+    ));
+
+    assert!(store.list_sessions().unwrap().is_empty());
+    assert!(store.list_flows(None, &FlowFilter::default()).unwrap().is_empty());
+    assert!(store.list_packets(None, &PacketFilter::default()).unwrap().is_empty());
+    assert!(store.list_audit_logs(None).unwrap().is_empty());
+}
+
+#[test]
+fn import_pcap_is_atomic_to_concurrent_wal_readers() {
+    let tmp = TempDirGuard::new("netpath_atomic_import");
+    let db_path = tmp.path().join("atomic.db");
+    let pcap_path = tmp.path().join("large_import.pcapng");
+
+    let mut raw_pcap = Vec::new();
+    {
+        let mut writer = PcapNgWriter::new(&mut raw_pcap).unwrap();
+        writer
+            .write_pcapng_block(InterfaceDescriptionBlock {
+                linktype: DataLink::ETHERNET,
+                snaplen: 65535,
+                options: vec![
+                    InterfaceDescriptionOption::IfName(Cow::Borrowed("Wi-Fi")),
+                    InterfaceDescriptionOption::IfTsResol(InterfaceTsResolution::NANO),
+                ],
+            })
+            .unwrap();
+        let base_ns = 1_765_560_000_000_000_000u64;
+        for i in 0..2500u64 {
+            let pkt = build_eth_ipv4_tcp(
+                [10, 0, 0, 2],
+                [93, 184, 216, 34],
+                50000 + (i % 10) as u16,
+                443,
+                1000 + i as u32,
+                None,
+                true,
+                false,
+                &[],
+            );
+            writer
+                .write_pcapng_block(EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: Duration::from_nanos(base_ns + i * 1_000_000),
+                    original_len: pkt.len() as u32,
+                    data: Cow::Borrowed(&pkt),
+                    options: Vec::new(),
+                })
+                .unwrap();
+        }
+    }
+    fs::write(&pcap_path, &raw_pcap).expect("write 2500-packet pcapng");
+
+    let store_writer = SqliteStore::open(&db_path).expect("open writer store");
+    let store_reader = SqliteStore::open(&db_path).expect("open reader store");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_reader = Arc::clone(&done);
+
+    let reader_handle = std::thread::spawn(move || {
+        while !done_reader.load(Ordering::Acquire) {
+            let sessions = store_reader.list_sessions().expect("reader list_sessions");
+            if !sessions.is_empty() {
+                assert_eq!(sessions.len(), 1);
+                assert!(
+                    sessions[0].ended_at_ns.is_some(),
+                    "reader observed partial uncommitted session with ended_at_ns == None"
+                );
+                let snap = store_reader
+                    .get_dashboard_snapshot(Some(&sessions[0].session_id))
+                    .expect("reader snapshot");
+                assert_eq!(
+                    snap.total_packets, 2500,
+                    "reader observed partial packet count {} during import",
+                    snap.total_packets
+                );
+                let audits = store_reader.list_audit_logs(Some(10)).expect("reader audits");
+                assert!(
+                    audits.iter().any(|a| a.action == "import_pcap"),
+                    "reader observed committed session before import_pcap audit entry"
+                );
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    let imported = import_pcap_file(&pcap_path, &store_writer, PrivacyMode::MetadataFirst, "Lab")
+        .expect("import 2500 packets");
+    done.store(true, Ordering::Release);
+    reader_handle.join().expect("reader thread clean");
+
+    let snap = store_writer
+        .get_dashboard_snapshot(Some(&imported.session_id))
+        .expect("final snapshot");
+    assert_eq!(snap.total_packets, 2500);
+    assert_eq!(store_writer.list_audit_logs(None).unwrap().len(), 1);
+}
+
+#[test]
+fn import_pcap_never_hits_fk_race_under_concurrent_reset() {
+    let tmp = TempDirGuard::new("netpath_fk_reset_race");
+    let db_path = tmp.path().join("fk_race.db");
+    let pcap_path = tmp.path().join("fk_race.pcapng");
+
+    let mut raw_pcap = Vec::new();
+    {
+        let mut writer = PcapNgWriter::new(&mut raw_pcap).unwrap();
+        writer
+            .write_pcapng_block(InterfaceDescriptionBlock {
+                linktype: DataLink::ETHERNET,
+                snaplen: 65535,
+                options: vec![
+                    InterfaceDescriptionOption::IfName(Cow::Borrowed("Wi-Fi")),
+                    InterfaceDescriptionOption::IfTsResol(InterfaceTsResolution::NANO),
+                ],
+            })
+            .unwrap();
+        let base_ns = 1_765_560_000_000_000_000u64;
+        for i in 0..2500u64 {
+            let pkt = build_eth_ipv4_tcp(
+                [10, 0, 0, 2],
+                [93, 184, 216, 34],
+                50000 + (i % 10) as u16,
+                443,
+                1000 + i as u32,
+                None,
+                true,
+                false,
+                &[],
+            );
+            writer
+                .write_pcapng_block(EnhancedPacketBlock {
+                    interface_id: 0,
+                    timestamp: Duration::from_nanos(base_ns + i * 1_000_000),
+                    original_len: pkt.len() as u32,
+                    data: Cow::Borrowed(&pkt),
+                    options: Vec::new(),
+                })
+                .unwrap();
+        }
+    }
+    fs::write(&pcap_path, &raw_pcap).expect("write pcapng");
+
+    let store_writer = SqliteStore::open(&db_path).expect("open writer store");
+    let store_resetter = SqliteStore::open(&db_path).expect("open resetter store");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_resetter = Arc::clone(&done);
+    let reset_handle = std::thread::spawn(move || {
+        while !done_resetter.load(Ordering::Acquire) {
+            store_resetter
+                .reset_session_data()
+                .expect("concurrent reset_session_data must succeed without lock/FK error");
+            std::thread::yield_now();
+        }
+    });
+
+    let import_res = import_pcap_file(&pcap_path, &store_writer, PrivacyMode::MetadataFirst, "Lab");
+    done.store(true, Ordering::Release);
+    reset_handle.join().expect("reset thread clean");
+
+    import_res.expect("import_pcap_file must never fail with FK race against concurrent reset");
 }

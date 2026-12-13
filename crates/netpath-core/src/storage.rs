@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -145,6 +145,32 @@ pub struct DashboardSnapshot {
     pub sensor_stats: SensorHealth,
 }
 
+/// Scoped single-connection SQLite write transaction for atomic multi-step mutations.
+pub struct SqliteWriteTx<'a> {
+    tx: Transaction<'a>,
+}
+
+impl SqliteWriteTx<'_> {
+    /// Inserts or updates a [`CaptureSession`] header record inside this transaction.
+    pub fn upsert_session(&mut self, session: &CaptureSession) -> Result<(), CoreError> {
+        upsert_session_conn(&self.tx, session)
+    }
+
+    /// Persists a batch of [`CorrelatedOutput`]s and [`ProcessRecord`]s inside this transaction.
+    pub fn flush_batch(
+        &mut self,
+        outputs: &[CorrelatedOutput],
+        processes: &[ProcessRecord],
+    ) -> Result<(), CoreError> {
+        flush_batch_conn(&self.tx, outputs, processes)
+    }
+
+    /// Appends an immutable entry to `audit_logs` inside this transaction.
+    pub fn append_audit(&mut self, entry: &AuditLogEntry) -> Result<(), CoreError> {
+        insert_audit_conn(&self.tx, entry)
+    }
+}
+
 /// Thread-safe SQLite WAL persistence store for all Stage 1 endpoint network evidence.
 #[derive(Clone)]
 pub struct SqliteStore {
@@ -181,68 +207,31 @@ impl SqliteStore {
             .map_err(|_| CoreError::Database("SQLite connection mutex poisoned".to_string()))
     }
 
+    /// Executes `f` inside a single `IMMEDIATE` SQLite write transaction, rolling back on error.
+    pub fn with_write_tx<T, F>(&self, f: F) -> Result<T, CoreError>
+    where
+        F: FnOnce(&mut SqliteWriteTx<'_>) -> Result<T, CoreError>,
+    {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut write_tx = SqliteWriteTx { tx };
+        let res = f(&mut write_tx)?;
+        write_tx.tx.commit().map_err(db_err)?;
+        Ok(res)
+    }
+
     /// Inserts or updates a [`CaptureSession`] header record.
     pub fn upsert_session(&self, session: &CaptureSession) -> Result<(), CoreError> {
         let conn = self.lock_conn()?;
-        let adapters_json = serde_json::to_string(&session.adapters)?;
-        let source_len = session.source_file_len.map(u64_to_i64).transpose()?;
-
-        conn.execute(
-            "INSERT INTO capture_sessions (
-                session_id, mode, adapters_json, privacy_mode,
-                source_file_path, source_file_sha256, source_file_len,
-                started_at_ns, ended_at_ns
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(session_id) DO UPDATE SET
-                mode = excluded.mode,
-                adapters_json = excluded.adapters_json,
-                privacy_mode = excluded.privacy_mode,
-                source_file_path = excluded.source_file_path,
-                source_file_sha256 = excluded.source_file_sha256,
-                source_file_len = excluded.source_file_len,
-                started_at_ns = excluded.started_at_ns,
-                ended_at_ns = excluded.ended_at_ns",
-            params![
-                session.session_id,
-                capture_mode_to_str(session.mode),
-                adapters_json,
-                privacy_mode_to_str(session.privacy_mode),
-                session.source_file_path,
-                session.source_file_sha256,
-                source_len,
-                session.started_at_ns,
-                session.ended_at_ns,
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        upsert_session_conn(&conn, session)
     }
 
     /// Fetches a single [`CaptureSession`] by `session_id`, if present.
     pub fn get_session(&self, session_id: &str) -> Result<Option<CaptureSession>, CoreError> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT session_id, mode, adapters_json, privacy_mode,
-                    source_file_path, source_file_sha256, source_file_len,
-                    started_at_ns, ended_at_ns
-             FROM capture_sessions
-             WHERE session_id = ?1",
-            params![session_id],
-            row_to_session,
-        )
-        .optional()
-        .map_err(db_err)
-    }
-
-    /// Deletes a single session and its cascaded child records (used to roll back aborted imports).
-    pub(crate) fn delete_session(&self, session_id: &str) -> Result<(), CoreError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM capture_sessions WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        get_session_conn(&conn, session_id)
     }
 
     /// Lists all persisted capture sessions ordered newest first.
@@ -275,282 +264,10 @@ impl SqliteStore {
         }
 
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
-
-        // 1. Upsert deduplicated FlowRecords first so child foreign keys resolve cleanly.
-        let mut latest_flows: HashMap<&str, &FlowRecord> = HashMap::new();
-        let mut flow_order: Vec<&str> = Vec::new();
-        for out in outputs {
-            if let Some(flow) = &out.flow {
-                let fid = flow.flow_id.as_str();
-                if !latest_flows.contains_key(fid) {
-                    flow_order.push(fid);
-                }
-                latest_flows.insert(fid, flow);
-            }
-        }
-
-        if !flow_order.is_empty() {
-            let mut flow_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO flows (
-                        flow_id, session_id, interface_name, protocol,
-                        src_ip, dst_ip, src_port, dst_port,
-                        start_ns, end_ns, bytes_tx, bytes_rx, packet_count, retransmits,
-                        handshake_rtt_ms, tcp_state, process_id, process_name,
-                        attribution_source, attribution_confidence,
-                        dns_event_id, dns_confidence, tls_sni
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4,
-                        ?5, ?6, ?7, ?8,
-                        ?9, ?10, ?11, ?12, ?13, ?14,
-                        ?15, ?16, ?17, ?18,
-                        ?19, ?20,
-                        ?21, ?22, ?23
-                    )
-                    ON CONFLICT(flow_id) DO UPDATE SET
-                        start_ns = MIN(flows.start_ns, excluded.start_ns),
-                        end_ns = MAX(flows.end_ns, excluded.end_ns),
-                        bytes_tx = excluded.bytes_tx,
-                        bytes_rx = excluded.bytes_rx,
-                        packet_count = excluded.packet_count,
-                        retransmits = excluded.retransmits,
-                        handshake_rtt_ms = COALESCE(excluded.handshake_rtt_ms, flows.handshake_rtt_ms),
-                        tcp_state = COALESCE(excluded.tcp_state, flows.tcp_state),
-                        process_id = COALESCE(excluded.process_id, flows.process_id),
-                        process_name = COALESCE(excluded.process_name, flows.process_name),
-                        attribution_source = COALESCE(excluded.attribution_source, flows.attribution_source),
-                        attribution_confidence = excluded.attribution_confidence,
-                        dns_event_id = COALESCE(excluded.dns_event_id, flows.dns_event_id),
-                        dns_confidence = COALESCE(excluded.dns_confidence, flows.dns_confidence),
-                        tls_sni = COALESCE(excluded.tls_sni, flows.tls_sni)",
-                )
-                .map_err(db_err)?;
-
-            for fid in flow_order {
-                let flow = latest_flows[fid];
-                flow_stmt
-                    .execute(params![
-                        flow.flow_id,
-                        flow.session_id,
-                        flow.interface_name,
-                        flow.protocol,
-                        flow.src_ip,
-                        flow.dst_ip,
-                        flow.src_port,
-                        flow.dst_port,
-                        flow.start_ns,
-                        flow.end_ns,
-                        u64_to_i64(flow.bytes_tx)?,
-                        u64_to_i64(flow.bytes_rx)?,
-                        u64_to_i64(flow.packet_count)?,
-                        u64_to_i64(flow.retransmits)?,
-                        flow.handshake_rtt_ms,
-                        flow.tcp_state,
-                        flow.process_id,
-                        flow.process_name,
-                        flow.attribution_source,
-                        confidence_to_str(flow.attribution_confidence),
-                        flow.dns_event_id,
-                        flow.dns_confidence.map(confidence_to_str),
-                        flow.tls_sni,
-                    ])
-                    .map_err(db_err)?;
-            }
-        }
-
-        // 2. Upsert ProcessRecords keyed by (session_id, pid).
-        if !processes.is_empty() {
-            let mut proc_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO processes (
-                        record_id, session_id, pid, parent_pid,
-                        exe_path, name, username,
-                        first_seen_ns, last_seen_ns, source, confidence
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                    ON CONFLICT(session_id, pid) DO UPDATE SET
-                        parent_pid = COALESCE(excluded.parent_pid, processes.parent_pid),
-                        exe_path = COALESCE(excluded.exe_path, processes.exe_path),
-                        name = COALESCE(excluded.name, processes.name),
-                        username = COALESCE(excluded.username, processes.username),
-                        first_seen_ns = MIN(processes.first_seen_ns, excluded.first_seen_ns),
-                        last_seen_ns = MAX(processes.last_seen_ns, excluded.last_seen_ns),
-                        source = excluded.source,
-                        confidence = excluded.confidence",
-                )
-                .map_err(db_err)?;
-
-            for p in processes {
-                proc_stmt
-                    .execute(params![
-                        p.record_id,
-                        p.session_id,
-                        p.pid,
-                        p.parent_pid,
-                        p.exe_path,
-                        p.name,
-                        p.username,
-                        p.first_seen_ns,
-                        p.last_seen_ns,
-                        p.source,
-                        confidence_to_str(p.confidence),
-                    ])
-                    .map_err(db_err)?;
-            }
-        }
-
-        // 3. Insert PacketRecords, DnsEvents, TlsSessions, and HttpRequests.
-        if !outputs.is_empty() {
-            let mut pkt_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO packets (
-                        packet_id, session_id, flow_id, pcap_file, pcap_packet_index,
-                        raw_evicted, timestamp_ns, interface_name, direction,
-                        src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port,
-                        l4_protocol, app_protocol, orig_len, captured_in_ram_len, stored_len,
-                        tcp_flags, seq_num, ack_num, payload_sha256,
-                        summary, source, confidence
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5,
-                        ?6, ?7, ?8, ?9,
-                        ?10, ?11, ?12, ?13, ?14, ?15,
-                        ?16, ?17, ?18, ?19, ?20,
-                        ?21, ?22, ?23, ?24,
-                        ?25, ?26, ?27
-                    )
-                    ON CONFLICT(packet_id) DO NOTHING",
-                )
-                .map_err(db_err)?;
-
-            let mut dns_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO dns_events (
-                        dns_id, session_id, flow_id, timestamp_ns,
-                        query_name, query_type, rcode, answers_json,
-                        latency_ms, process_id, source, confidence
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                    ON CONFLICT(dns_id) DO UPDATE SET
-                        flow_id = COALESCE(excluded.flow_id, dns_events.flow_id),
-                        rcode = COALESCE(excluded.rcode, dns_events.rcode),
-                        answers_json = excluded.answers_json,
-                        latency_ms = COALESCE(excluded.latency_ms, dns_events.latency_ms),
-                        process_id = COALESCE(excluded.process_id, dns_events.process_id),
-                        confidence = excluded.confidence",
-                )
-                .map_err(db_err)?;
-
-            let mut tls_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO tls_sessions (
-                        tls_id, flow_id, timestamp_ns, sni,
-                        tls_version, cipher_suite, alpn, handshake_ms,
-                        source, confidence
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                    ON CONFLICT(tls_id) DO NOTHING",
-                )
-                .map_err(db_err)?;
-
-            let mut http_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO http_requests (
-                        http_id, flow_id, timestamp_ns, method,
-                        host, path, status_code, source, confidence
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                    ON CONFLICT(http_id) DO UPDATE SET
-                        status_code = COALESCE(excluded.status_code, http_requests.status_code),
-                        timestamp_ns = MAX(http_requests.timestamp_ns, excluded.timestamp_ns)",
-                )
-                .map_err(db_err)?;
-
-            for out in outputs {
-                let p = &out.packet;
-                pkt_stmt
-                    .execute(params![
-                        p.packet_id,
-                        p.session_id,
-                        p.flow_id,
-                        p.pcap_file,
-                        p.pcap_packet_index,
-                        p.raw_evicted,
-                        p.timestamp_ns,
-                        p.interface_name,
-                        direction_to_str(p.direction),
-                        p.src_mac,
-                        p.dst_mac,
-                        p.src_ip,
-                        p.dst_ip,
-                        p.src_port,
-                        p.dst_port,
-                        p.l4_protocol,
-                        p.app_protocol,
-                        p.orig_len,
-                        p.captured_in_ram_len,
-                        p.stored_len,
-                        p.tcp_flags,
-                        p.seq_num,
-                        p.ack_num,
-                        p.payload_sha256,
-                        p.summary,
-                        p.source,
-                        confidence_to_str(p.confidence),
-                    ])
-                    .map_err(db_err)?;
-
-                if let Some(dns) = &out.dns_event {
-                    let answers_json = serde_json::to_string(&dns.answers)?;
-                    dns_stmt
-                        .execute(params![
-                            dns.dns_id,
-                            dns.session_id,
-                            dns.flow_id,
-                            dns.timestamp_ns,
-                            dns.query_name,
-                            dns.query_type,
-                            dns.rcode,
-                            answers_json,
-                            dns.latency_ms,
-                            dns.process_id,
-                            dns.source,
-                            confidence_to_str(dns.confidence),
-                        ])
-                        .map_err(db_err)?;
-                }
-
-                if let Some(tls) = &out.tls_session {
-                    tls_stmt
-                        .execute(params![
-                            tls.tls_id,
-                            tls.flow_id,
-                            tls.timestamp_ns,
-                            tls.sni,
-                            tls.tls_version,
-                            tls.cipher_suite,
-                            tls.alpn,
-                            tls.handshake_ms,
-                            tls.source,
-                            confidence_to_str(tls.confidence),
-                        ])
-                        .map_err(db_err)?;
-                }
-
-                if let Some(http) = &out.http_request {
-                    http_stmt
-                        .execute(params![
-                            http.http_id,
-                            http.flow_id,
-                            http.timestamp_ns,
-                            http.method,
-                            http.host,
-                            http.path,
-                            http.status_code,
-                            http.source,
-                            confidence_to_str(http.confidence),
-                        ])
-                        .map_err(db_err)?;
-                }
-            }
-        }
-
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        flush_batch_conn(&tx, outputs, processes)?;
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -559,7 +276,9 @@ impl SqliteStore {
     /// and appends an `"ring_buffer_evict"` entry to `audit_logs`.
     pub fn evict_pcap_file(&self, pcap_file: &str, os_user: &str) -> Result<u64, CoreError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
 
         let affected = tx
             .execute(
@@ -578,7 +297,7 @@ impl SqliteStore {
                 "packets_marked_evicted": affected,
             }),
         };
-        insert_audit_tx(&tx, &audit)?;
+        insert_audit_conn(&tx, &audit)?;
 
         tx.commit().map_err(db_err)?;
         Ok(affected)
@@ -594,7 +313,9 @@ impl SqliteStore {
         }
 
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
 
         let total: i64 = tx
             .query_row("SELECT COUNT(*) FROM packets", [], |row| row.get(0))
@@ -631,7 +352,7 @@ impl SqliteStore {
                     "max_packet_rows": max_packet_rows,
                 }),
             };
-            insert_audit_tx(&tx, &audit)?;
+            insert_audit_conn(&tx, &audit)?;
         }
 
         tx.commit().map_err(db_err)?;
@@ -641,8 +362,10 @@ impl SqliteStore {
     /// Appends an immutable entry to `audit_logs`.
     pub fn append_audit(&self, entry: &AuditLogEntry) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
-        insert_audit_tx(&tx, entry)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        insert_audit_conn(&tx, entry)?;
         tx.commit().map_err(db_err)?;
         Ok(())
     }
@@ -989,19 +712,7 @@ impl SqliteStore {
     /// Reads persisted [`AppSettings`], returning [`AppSettings::default()`] if none were saved yet.
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         let conn = self.lock_conn()?;
-        let json_opt: Option<String> = conn
-            .query_row(
-                "SELECT settings_json FROM settings WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-
-        match json_opt {
-            Some(json) => Ok(serde_json::from_str(&json)?),
-            None => Ok(AppSettings::default()),
-        }
+        get_settings_conn(&conn)
     }
 
     /// Validates retention/snaplen bounds and persists [`AppSettings`].
@@ -1024,7 +735,9 @@ impl SqliteStore {
     /// Deletes all captured/imported session telemetry while preserving settings and audit logs.
     pub fn reset_session_data(&self) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         tx.execute_batch(
             "DELETE FROM http_requests;
              DELETE FROM tls_sessions;
@@ -1045,24 +758,11 @@ impl SqliteStore {
         &self,
         session_id: Option<&str>,
     ) -> Result<DashboardSnapshot, CoreError> {
-        let settings = self.get_settings()?;
+        let conn = self.lock_conn()?;
+        let settings = get_settings_conn(&conn)?;
         let session = match session_id {
-            Some(sid) => self.get_session(sid)?,
-            None => {
-                let conn = self.lock_conn()?;
-                conn.query_row(
-                    "SELECT session_id, mode, adapters_json, privacy_mode,
-                            source_file_path, source_file_sha256, source_file_len,
-                            started_at_ns, ended_at_ns
-                     FROM capture_sessions
-                     ORDER BY started_at_ns DESC, rowid DESC
-                     LIMIT 1",
-                    [],
-                    row_to_session,
-                )
-                .optional()
-                .map_err(db_err)?
-            }
+            Some(sid) => get_session_conn(&conn, sid)?,
+            None => get_latest_session_conn(&conn)?,
         };
 
         let ring_buffer_bytes_cap = settings
@@ -1099,7 +799,6 @@ impl SqliteStore {
             });
         };
 
-        let conn = self.lock_conn()?;
         let sid = &sess.session_id;
 
         let total_flows = i64_to_u64(
@@ -1375,9 +1074,378 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn insert_audit_tx(tx: &Transaction<'_>, entry: &AuditLogEntry) -> Result<(), CoreError> {
+fn upsert_session_conn(conn: &Connection, session: &CaptureSession) -> Result<(), CoreError> {
+    let adapters_json = serde_json::to_string(&session.adapters)?;
+    let source_len = session.source_file_len.map(u64_to_i64).transpose()?;
+
+    conn.execute(
+        "INSERT INTO capture_sessions (
+            session_id, mode, adapters_json, privacy_mode,
+            source_file_path, source_file_sha256, source_file_len,
+            started_at_ns, ended_at_ns
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(session_id) DO UPDATE SET
+            mode = excluded.mode,
+            adapters_json = excluded.adapters_json,
+            privacy_mode = excluded.privacy_mode,
+            source_file_path = excluded.source_file_path,
+            source_file_sha256 = excluded.source_file_sha256,
+            source_file_len = excluded.source_file_len,
+            started_at_ns = excluded.started_at_ns,
+            ended_at_ns = excluded.ended_at_ns",
+        params![
+            session.session_id,
+            capture_mode_to_str(session.mode),
+            adapters_json,
+            privacy_mode_to_str(session.privacy_mode),
+            session.source_file_path,
+            session.source_file_sha256,
+            source_len,
+            session.started_at_ns,
+            session.ended_at_ns,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn get_session_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<CaptureSession>, CoreError> {
+    conn.query_row(
+        "SELECT session_id, mode, adapters_json, privacy_mode,
+                source_file_path, source_file_sha256, source_file_len,
+                started_at_ns, ended_at_ns
+         FROM capture_sessions
+         WHERE session_id = ?1",
+        params![session_id],
+        row_to_session,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+fn get_latest_session_conn(conn: &Connection) -> Result<Option<CaptureSession>, CoreError> {
+    conn.query_row(
+        "SELECT session_id, mode, adapters_json, privacy_mode,
+                source_file_path, source_file_sha256, source_file_len,
+                started_at_ns, ended_at_ns
+         FROM capture_sessions
+         ORDER BY started_at_ns DESC, rowid DESC
+         LIMIT 1",
+        [],
+        row_to_session,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+fn get_settings_conn(conn: &Connection) -> Result<AppSettings, CoreError> {
+    let json_opt: Option<String> = conn
+        .query_row(
+            "SELECT settings_json FROM settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+
+    match json_opt {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None => Ok(AppSettings::default()),
+    }
+}
+
+fn flush_batch_conn(
+    conn: &Connection,
+    outputs: &[CorrelatedOutput],
+    processes: &[ProcessRecord],
+) -> Result<(), CoreError> {
+    if outputs.is_empty() && processes.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Upsert deduplicated FlowRecords first so child foreign keys resolve cleanly.
+    let mut latest_flows: HashMap<&str, &FlowRecord> = HashMap::new();
+    let mut flow_order: Vec<&str> = Vec::new();
+    for out in outputs {
+        if let Some(flow) = &out.flow {
+            let fid = flow.flow_id.as_str();
+            if !latest_flows.contains_key(fid) {
+                flow_order.push(fid);
+            }
+            latest_flows.insert(fid, flow);
+        }
+    }
+
+    if !flow_order.is_empty() {
+        let mut flow_stmt = conn
+            .prepare_cached(
+                "INSERT INTO flows (
+                    flow_id, session_id, interface_name, protocol,
+                    src_ip, dst_ip, src_port, dst_port,
+                    start_ns, end_ns, bytes_tx, bytes_rx, packet_count, retransmits,
+                    handshake_rtt_ms, tcp_state, process_id, process_name,
+                    attribution_source, attribution_confidence,
+                    dns_event_id, dns_confidence, tls_sni
+                ) VALUES (
+                    ?1, ?2, ?3, ?4,
+                    ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?17, ?18,
+                    ?19, ?20,
+                    ?21, ?22, ?23
+                )
+                ON CONFLICT(flow_id) DO UPDATE SET
+                    start_ns = MIN(flows.start_ns, excluded.start_ns),
+                    end_ns = MAX(flows.end_ns, excluded.end_ns),
+                    bytes_tx = excluded.bytes_tx,
+                    bytes_rx = excluded.bytes_rx,
+                    packet_count = excluded.packet_count,
+                    retransmits = excluded.retransmits,
+                    handshake_rtt_ms = COALESCE(excluded.handshake_rtt_ms, flows.handshake_rtt_ms),
+                    tcp_state = COALESCE(excluded.tcp_state, flows.tcp_state),
+                    process_id = COALESCE(excluded.process_id, flows.process_id),
+                    process_name = COALESCE(excluded.process_name, flows.process_name),
+                    attribution_source = COALESCE(excluded.attribution_source, flows.attribution_source),
+                    attribution_confidence = excluded.attribution_confidence,
+                    dns_event_id = COALESCE(excluded.dns_event_id, flows.dns_event_id),
+                    dns_confidence = COALESCE(excluded.dns_confidence, flows.dns_confidence),
+                    tls_sni = COALESCE(excluded.tls_sni, flows.tls_sni)",
+            )
+            .map_err(db_err)?;
+
+        for fid in flow_order {
+            let flow = latest_flows[fid];
+            flow_stmt
+                .execute(params![
+                    flow.flow_id,
+                    flow.session_id,
+                    flow.interface_name,
+                    flow.protocol,
+                    flow.src_ip,
+                    flow.dst_ip,
+                    flow.src_port,
+                    flow.dst_port,
+                    flow.start_ns,
+                    flow.end_ns,
+                    u64_to_i64(flow.bytes_tx)?,
+                    u64_to_i64(flow.bytes_rx)?,
+                    u64_to_i64(flow.packet_count)?,
+                    u64_to_i64(flow.retransmits)?,
+                    flow.handshake_rtt_ms,
+                    flow.tcp_state,
+                    flow.process_id,
+                    flow.process_name,
+                    flow.attribution_source,
+                    confidence_to_str(flow.attribution_confidence),
+                    flow.dns_event_id,
+                    flow.dns_confidence.map(confidence_to_str),
+                    flow.tls_sni,
+                ])
+                .map_err(db_err)?;
+        }
+    }
+
+    // 2. Upsert ProcessRecords keyed by (session_id, pid).
+    if !processes.is_empty() {
+        let mut proc_stmt = conn
+            .prepare_cached(
+                "INSERT INTO processes (
+                    record_id, session_id, pid, parent_pid,
+                    exe_path, name, username,
+                    first_seen_ns, last_seen_ns, source, confidence
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(session_id, pid) DO UPDATE SET
+                    parent_pid = COALESCE(excluded.parent_pid, processes.parent_pid),
+                    exe_path = COALESCE(excluded.exe_path, processes.exe_path),
+                    name = COALESCE(excluded.name, processes.name),
+                    username = COALESCE(excluded.username, processes.username),
+                    first_seen_ns = MIN(processes.first_seen_ns, excluded.first_seen_ns),
+                    last_seen_ns = MAX(processes.last_seen_ns, excluded.last_seen_ns),
+                    source = excluded.source,
+                    confidence = excluded.confidence",
+            )
+            .map_err(db_err)?;
+
+        for p in processes {
+            proc_stmt
+                .execute(params![
+                    p.record_id,
+                    p.session_id,
+                    p.pid,
+                    p.parent_pid,
+                    p.exe_path,
+                    p.name,
+                    p.username,
+                    p.first_seen_ns,
+                    p.last_seen_ns,
+                    p.source,
+                    confidence_to_str(p.confidence),
+                ])
+                .map_err(db_err)?;
+        }
+    }
+
+    // 3. Insert PacketRecords, DnsEvents, TlsSessions, and HttpRequests.
+    if !outputs.is_empty() {
+        let mut pkt_stmt = conn
+            .prepare_cached(
+                "INSERT INTO packets (
+                    packet_id, session_id, flow_id, pcap_file, pcap_packet_index,
+                    raw_evicted, timestamp_ns, interface_name, direction,
+                    src_mac, dst_mac, src_ip, dst_ip, src_port, dst_port,
+                    l4_protocol, app_protocol, orig_len, captured_in_ram_len, stored_len,
+                    tcp_flags, seq_num, ack_num, payload_sha256,
+                    summary, source, confidence
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24,
+                    ?25, ?26, ?27
+                )
+                ON CONFLICT(packet_id) DO NOTHING",
+            )
+            .map_err(db_err)?;
+
+        let mut dns_stmt = conn
+            .prepare_cached(
+                "INSERT INTO dns_events (
+                    dns_id, session_id, flow_id, timestamp_ns,
+                    query_name, query_type, rcode, answers_json,
+                    latency_ms, process_id, source, confidence
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(dns_id) DO UPDATE SET
+                    flow_id = COALESCE(excluded.flow_id, dns_events.flow_id),
+                    rcode = COALESCE(excluded.rcode, dns_events.rcode),
+                    answers_json = excluded.answers_json,
+                    latency_ms = COALESCE(excluded.latency_ms, dns_events.latency_ms),
+                    process_id = COALESCE(excluded.process_id, dns_events.process_id),
+                    confidence = excluded.confidence",
+            )
+            .map_err(db_err)?;
+
+        let mut tls_stmt = conn
+            .prepare_cached(
+                "INSERT INTO tls_sessions (
+                    tls_id, flow_id, timestamp_ns, sni,
+                    tls_version, cipher_suite, alpn, handshake_ms,
+                    source, confidence
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(tls_id) DO NOTHING",
+            )
+            .map_err(db_err)?;
+
+        let mut http_stmt = conn
+            .prepare_cached(
+                "INSERT INTO http_requests (
+                    http_id, flow_id, timestamp_ns, method,
+                    host, path, status_code, source, confidence
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(http_id) DO UPDATE SET
+                    status_code = COALESCE(excluded.status_code, http_requests.status_code),
+                    timestamp_ns = MAX(http_requests.timestamp_ns, excluded.timestamp_ns)",
+            )
+            .map_err(db_err)?;
+
+        for out in outputs {
+            let p = &out.packet;
+            pkt_stmt
+                .execute(params![
+                    p.packet_id,
+                    p.session_id,
+                    p.flow_id,
+                    p.pcap_file,
+                    p.pcap_packet_index,
+                    p.raw_evicted,
+                    p.timestamp_ns,
+                    p.interface_name,
+                    direction_to_str(p.direction),
+                    p.src_mac,
+                    p.dst_mac,
+                    p.src_ip,
+                    p.dst_ip,
+                    p.src_port,
+                    p.dst_port,
+                    p.l4_protocol,
+                    p.app_protocol,
+                    p.orig_len,
+                    p.captured_in_ram_len,
+                    p.stored_len,
+                    p.tcp_flags,
+                    p.seq_num,
+                    p.ack_num,
+                    p.payload_sha256,
+                    p.summary,
+                    p.source,
+                    confidence_to_str(p.confidence),
+                ])
+                .map_err(db_err)?;
+
+            if let Some(dns) = &out.dns_event {
+                let answers_json = serde_json::to_string(&dns.answers)?;
+                dns_stmt
+                    .execute(params![
+                        dns.dns_id,
+                        dns.session_id,
+                        dns.flow_id,
+                        dns.timestamp_ns,
+                        dns.query_name,
+                        dns.query_type,
+                        dns.rcode,
+                        answers_json,
+                        dns.latency_ms,
+                        dns.process_id,
+                        dns.source,
+                        confidence_to_str(dns.confidence),
+                    ])
+                    .map_err(db_err)?;
+            }
+
+            if let Some(tls) = &out.tls_session {
+                tls_stmt
+                    .execute(params![
+                        tls.tls_id,
+                        tls.flow_id,
+                        tls.timestamp_ns,
+                        tls.sni,
+                        tls.tls_version,
+                        tls.cipher_suite,
+                        tls.alpn,
+                        tls.handshake_ms,
+                        tls.source,
+                        confidence_to_str(tls.confidence),
+                    ])
+                    .map_err(db_err)?;
+            }
+
+            if let Some(http) = &out.http_request {
+                http_stmt
+                    .execute(params![
+                        http.http_id,
+                        http.flow_id,
+                        http.timestamp_ns,
+                        http.method,
+                        http.host,
+                        http.path,
+                        http.status_code,
+                        http.source,
+                        confidence_to_str(http.confidence),
+                    ])
+                    .map_err(db_err)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn insert_audit_conn(conn: &Connection, entry: &AuditLogEntry) -> Result<(), CoreError> {
     let details_str = serde_json::to_string(&entry.details_json)?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO audit_logs (audit_id, timestamp_ns, os_user, action, details_json)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -1396,6 +1464,74 @@ fn query_throughput_series(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Vec<ThroughputBucket>, CoreError> {
+    let (min_opt, max_opt): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT MIN(timestamp_ns), MAX(timestamp_ns) FROM packets WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(db_err)?;
+    let (Some(min_ts), Some(max_ts)) = (min_opt, max_opt) else {
+        return Ok(Vec::new());
+    };
+
+    let span_i128 = i128::from(max_ts) - i128::from(min_ts);
+    let bucket_width: i64 = if span_i128 <= 0 {
+        1_000_000_000
+    } else {
+        ((span_i128 + 59) / 60).clamp(1, i128::from(i64::MAX)) as i64
+    };
+
+    if span_i128 <= i128::from(i64::MAX) {
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                     ((timestamp_ns - ?2) / ?3) AS bucket_idx,
+                     COALESCE(SUM(CASE WHEN direction = 'ingress' THEN orig_len ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN direction = 'egress' THEN orig_len ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN direction IN ('loopback', 'unknown') THEN orig_len ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN direction NOT IN ('ingress', 'egress', 'loopback', 'unknown') THEN 1 ELSE 0 END), 0),
+                     COUNT(*)
+                 FROM packets
+                 WHERE session_id = ?1
+                 GROUP BY bucket_idx
+                 ORDER BY bucket_idx ASC",
+            )
+            .map_err(db_err)?;
+
+        let mut rows = stmt
+            .query(params![session_id, min_ts, bucket_width])
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let idx: i64 = row.get(0).map_err(db_err)?;
+            let ingress_bytes = i64_to_u64(row.get(1).map_err(db_err)?)?;
+            let egress_bytes = i64_to_u64(row.get(2).map_err(db_err)?)?;
+            let other_bytes = i64_to_u64(row.get(3).map_err(db_err)?)?;
+            let invalid_dirs: i64 = row.get(4).map_err(db_err)?;
+            if invalid_dirs > 0 {
+                return Err(CoreError::Database(
+                    "unknown direction value in packets table".to_string(),
+                ));
+            }
+            let packet_count = i64_to_u64(row.get(5).map_err(db_err)?)?;
+
+            let idx = idx.max(0);
+            let b_start = min_ts.saturating_add(idx.saturating_mul(bucket_width));
+            let b_end = b_start.saturating_add(bucket_width);
+            out.push(ThroughputBucket {
+                bucket_start_ns: b_start,
+                bucket_end_ns: b_end,
+                ingress_bytes,
+                egress_bytes,
+                other_bytes,
+                packet_count,
+            });
+        }
+        return Ok(out);
+    }
+
+    // Fallback for extreme >i64::MAX synthetic spans: stream with zero String allocations.
     let mut stmt = conn
         .prepare(
             "SELECT timestamp_ns, direction, orig_len
@@ -1404,33 +1540,20 @@ fn query_throughput_series(
              ORDER BY timestamp_ns ASC, rowid ASC",
         )
         .map_err(db_err)?;
-    let samples = collect_rows(
-        stmt.query_map(params![session_id], |row| {
-            let ts: i64 = row.get(0)?;
-            let dir_str: String = row.get(1)?;
-            let orig_len: u32 = row.get(2)?;
-            Ok((ts, dir_str, orig_len))
-        })
-        .map_err(db_err)?,
-    )?;
-
-    if samples.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let min_ts = samples.first().map_or(0, |s| s.0);
-    let max_ts = samples.last().map_or(min_ts, |s| s.0);
-    let span = max_ts.saturating_sub(min_ts);
-    let bucket_width: i64 = if span <= 0 {
-        1_000_000_000
-    } else {
-        ((span as i128 + 59) / 60).max(1) as i64
-    };
-
+    let mut rows = stmt.query(params![session_id]).map_err(db_err)?;
     let mut buckets: BTreeMap<i64, ThroughputBucket> = BTreeMap::new();
-    for (ts, dir_str, orig_len) in samples {
-        let dir = parse_direction(&dir_str).map_err(|e| CoreError::Database(e.to_string()))?;
-        let idx = ((ts.saturating_sub(min_ts)) / bucket_width).max(0);
+    while let Some(row) = rows.next().map_err(db_err)? {
+        let ts: i64 = row.get(0).map_err(db_err)?;
+        let dir_str = row
+            .get_ref(1)
+            .map_err(db_err)?
+            .as_str()
+            .map_err(|e| db_err(rusqlite::Error::from(e)))?;
+        let dir = parse_direction(dir_str).map_err(db_err)?;
+        let orig_len: u32 = row.get(2).map_err(db_err)?;
+
+        let idx_i128 = ((i128::from(ts) - i128::from(min_ts)) / i128::from(bucket_width)).max(0);
+        let idx = i64::try_from(idx_i128).unwrap_or(i64::MAX);
         let b_start = min_ts.saturating_add(idx.saturating_mul(bucket_width));
         let b_end = b_start.saturating_add(bucket_width);
         let entry = buckets.entry(idx).or_insert_with(|| ThroughputBucket {
@@ -2197,5 +2320,180 @@ mod tests {
             store.enforce_packet_row_cap(0),
             Err(CoreError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn throughput_series_buckets_ingress_egress_and_other_accurately() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let session = CaptureSession {
+            session_id: session_id.clone(),
+            mode: CaptureMode::LiveNpcap,
+            adapters: vec![],
+            privacy_mode: PrivacyMode::MetadataFirst,
+            source_file_path: None,
+            source_file_sha256: None,
+            source_file_len: None,
+            started_at_ns: 1_000_000_000,
+            ended_at_ns: Some(2_000_000_000),
+        };
+        store.upsert_session(&session).unwrap();
+
+        let empty_snap = store.get_dashboard_snapshot(Some(&session_id)).unwrap();
+        assert!(empty_snap.throughput_series.is_empty());
+
+        let mk_packet = |idx: u32, ts_ns: i64, dir: Direction, orig_len: u32| CorrelatedOutput {
+            packet: PacketRecord {
+                packet_id: format!("pkt-{idx}"),
+                session_id: session_id.clone(),
+                flow_id: None,
+                pcap_file: "seg_000001.pcapng".to_string(),
+                pcap_packet_index: idx,
+                raw_evicted: false,
+                timestamp_ns: ts_ns,
+                interface_name: "Wi-Fi".to_string(),
+                direction: dir,
+                src_mac: None,
+                dst_mac: None,
+                src_ip: None,
+                dst_ip: None,
+                src_port: None,
+                dst_port: None,
+                l4_protocol: "TCP".to_string(),
+                app_protocol: None,
+                orig_len,
+                captured_in_ram_len: orig_len,
+                stored_len: orig_len,
+                tcp_flags: None,
+                seq_num: None,
+                ack_num: None,
+                payload_sha256: None,
+                summary: "pkt".to_string(),
+                source: "npcap".to_string(),
+                confidence: Confidence::Unknown,
+            },
+            flow: None,
+            dns_event: None,
+            tls_session: None,
+            http_request: None,
+        };
+
+        let batch = vec![
+            mk_packet(1, 1_000_000_000, Direction::Ingress, 100),
+            mk_packet(2, 1_000_000_000, Direction::Egress, 250),
+            mk_packet(3, 1_000_000_000, Direction::Loopback, 40),
+            mk_packet(4, 1_000_000_000, Direction::Unknown, 60),
+            mk_packet(5, 61_000_000_000, Direction::Ingress, 500),
+        ];
+        store.flush_batch(&batch, &[]).unwrap();
+
+        let snap = store.get_dashboard_snapshot(Some(&session_id)).unwrap();
+        assert_eq!(snap.total_packets, 5);
+        assert_eq!(snap.total_bytes, 950);
+        assert_eq!(snap.throughput_series.len(), 2);
+
+        let b0 = &snap.throughput_series[0];
+        assert_eq!(b0.bucket_start_ns, 1_000_000_000);
+        assert_eq!(b0.bucket_end_ns, 2_000_000_000);
+        assert_eq!(b0.ingress_bytes, 100);
+        assert_eq!(b0.egress_bytes, 250);
+        assert_eq!(b0.other_bytes, 100);
+        assert_eq!(b0.packet_count, 4);
+
+        let b1 = &snap.throughput_series[1];
+        assert_eq!(b1.bucket_start_ns, 61_000_000_000);
+        assert_eq!(b1.bucket_end_ns, 62_000_000_000);
+        assert_eq!(b1.ingress_bytes, 500);
+        assert_eq!(b1.egress_bytes, 0);
+        assert_eq!(b1.other_bytes, 0);
+        assert_eq!(b1.packet_count, 1);
+    }
+
+    #[test]
+    fn dashboard_snapshot_is_consistent_under_concurrent_writes_and_reset() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store = SqliteStore::open_in_memory().unwrap();
+        let writer = store.clone();
+        let reader = store.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+
+        let reader_handle = std::thread::spawn(move || {
+            while !done_reader.load(Ordering::Acquire) {
+                let snap = reader.get_dashboard_snapshot(None).unwrap();
+                if snap.session.is_some() {
+                    assert_eq!(snap.total_packets, 2);
+                    assert_eq!(snap.total_bytes, 128);
+                    let bucket_packets: u64 =
+                        snap.throughput_series.iter().map(|b| b.packet_count).sum();
+                    assert_eq!(bucket_packets, 2);
+                } else {
+                    assert_eq!(snap.total_packets, 0);
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        for iter in 0..40i64 {
+            let session_id = Uuid::new_v4().to_string();
+            let session = CaptureSession {
+                session_id: session_id.clone(),
+                mode: CaptureMode::LiveNpcap,
+                adapters: vec![],
+                privacy_mode: PrivacyMode::MetadataFirst,
+                source_file_path: None,
+                source_file_sha256: None,
+                source_file_len: None,
+                started_at_ns: 1_000 + iter,
+                ended_at_ns: Some(2_000 + iter),
+            };
+            let mk = |idx: u32| CorrelatedOutput {
+                packet: PacketRecord {
+                    packet_id: Uuid::new_v4().to_string(),
+                    session_id: session_id.clone(),
+                    flow_id: None,
+                    pcap_file: "seg_000001.pcapng".to_string(),
+                    pcap_packet_index: idx,
+                    raw_evicted: false,
+                    timestamp_ns: 1_000 + i64::from(idx),
+                    interface_name: "Wi-Fi".to_string(),
+                    direction: Direction::Ingress,
+                    src_mac: None,
+                    dst_mac: None,
+                    src_ip: None,
+                    dst_ip: None,
+                    src_port: None,
+                    dst_port: None,
+                    l4_protocol: "TCP".to_string(),
+                    app_protocol: None,
+                    orig_len: 64,
+                    captured_in_ram_len: 64,
+                    stored_len: 54,
+                    tcp_flags: None,
+                    seq_num: None,
+                    ack_num: None,
+                    payload_sha256: None,
+                    summary: "pkt".to_string(),
+                    source: "npcap".to_string(),
+                    confidence: Confidence::Unknown,
+                },
+                flow: None,
+                dns_event: None,
+                tls_session: None,
+                http_request: None,
+            };
+            let batch = [mk(1), mk(2)];
+            writer
+                .with_write_tx(|tx| {
+                    tx.upsert_session(&session)?;
+                    tx.flush_batch(&batch, &[])?;
+                    Ok(())
+                })
+                .unwrap();
+            writer.reset_session_data().unwrap();
+        }
+
+        done.store(true, Ordering::Release);
+        reader_handle.join().unwrap();
     }
 }
