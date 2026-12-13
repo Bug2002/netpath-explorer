@@ -13,9 +13,10 @@ use uuid::Uuid;
 
 use crate::correlator::CorrelatedOutput;
 use crate::model::{
-    AdapterCaptureStats, AppSettings, AuditLogEntry, CaptureMode, CaptureSession, Confidence,
-    CoreError, Direction, DnsEvent, FlowEvidence, FlowRecord, HttpRequest, PacketRecord,
-    PrivacyMode, ProcessRecord, SensorHealth, TlsSession,
+    AdapterCaptureStats, AppSettings, ArpConflict, AuditLogEntry, CaptureMode, CaptureSession,
+    Confidence, CoreError, Device, DeviceType, Direction, DnsEvent, FlowEvidence, FlowRecord,
+    GeoRecord, HttpRequest, LinkRecord, LinkStatus, PacketRecord, PrivacyMode, ProbeProtocol,
+    ProcessRecord, RouteHop, RouteTrace, SensorHealth, TlsSession, TopologyLayer,
 };
 
 const MIN_SEGMENT_BYTES: u64 = 512;
@@ -744,6 +745,349 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Persists or updates cached geographic/ASN/CDN/IXP metadata for an IP address.
+    pub fn upsert_geo_record(&self, geo: &GeoRecord) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        upsert_geo_record_conn(&conn, geo)
+    }
+
+    /// Reads cached geographic/ASN/CDN/IXP metadata for `ip`, if present.
+    pub fn get_geo_record(&self, ip: &str) -> Result<Option<GeoRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT ip, lat, lon, accuracy_radius_km, country, city, asn, as_org,
+                    cdn_provider, ixp_name, is_anycast_or_cdn, is_private_or_reserved,
+                    source, confidence, observed_at_ns
+             FROM geo_cache
+             WHERE ip = ?1",
+            params![ip],
+            row_to_geo_record,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Lists all cached [`GeoRecord`] entries in SQLite.
+    pub fn list_geo_records(&self) -> Result<Vec<GeoRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT ip, lat, lon, accuracy_radius_km, country, city, asn, as_org,
+                        cdn_provider, ixp_name, is_anycast_or_cdn, is_private_or_reserved,
+                        source, confidence, observed_at_ns
+                 FROM geo_cache
+                 ORDER BY observed_at_ns DESC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_geo_record).map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Persists a completed [`RouteTrace`] and its [`RouteHop`] rows in a single write transaction.
+    pub fn save_route_trace(&self, trace: &RouteTrace) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+
+        tx.execute(
+            "INSERT INTO route_traces (
+                trace_id, session_id, flow_id, target_ip, target_host, probe_protocol,
+                tcp_reachable, tcp_probe_port, tcp_connect_ms, max_hops, reached_target,
+                asymmetric_divergence, divergence_note, started_at_ns, ended_at_ns, source
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16
+            )
+            ON CONFLICT(trace_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                flow_id = excluded.flow_id,
+                target_ip = excluded.target_ip,
+                target_host = excluded.target_host,
+                probe_protocol = excluded.probe_protocol,
+                tcp_reachable = excluded.tcp_reachable,
+                tcp_probe_port = excluded.tcp_probe_port,
+                tcp_connect_ms = excluded.tcp_connect_ms,
+                max_hops = excluded.max_hops,
+                reached_target = excluded.reached_target,
+                asymmetric_divergence = excluded.asymmetric_divergence,
+                divergence_note = excluded.divergence_note,
+                started_at_ns = excluded.started_at_ns,
+                ended_at_ns = excluded.ended_at_ns,
+                source = excluded.source",
+            params![
+                trace.trace_id,
+                trace.session_id,
+                trace.flow_id,
+                trace.target_ip,
+                trace.target_host,
+                probe_protocol_to_str(trace.probe_protocol),
+                trace.tcp_reachable.map(i64::from),
+                trace.tcp_probe_port.map(i64::from),
+                trace.tcp_connect_ms,
+                i64::from(trace.max_hops),
+                i64::from(trace.reached_target),
+                i64::from(trace.asymmetric_divergence),
+                trace.divergence_note,
+                trace.started_at_ns,
+                trace.ended_at_ns,
+                trace.source,
+            ],
+        )
+        .map_err(db_err)?;
+
+        tx.execute(
+            "DELETE FROM route_hops WHERE trace_id = ?1",
+            params![trace.trace_id],
+        )
+        .map_err(db_err)?;
+
+        for hop in &trace.hops {
+            let geo_json = hop
+                .geo
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO route_hops (
+                    hop_id, trace_id, ttl, hop_ip, rdns_hostname,
+                    rtt_min_ms, rtt_avg_ms, rtt_max_ms, probes_sent, probes_received,
+                    is_unknown_hop, asn, as_org, geo_json, estimated_cable,
+                    ixp_name, confidence
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17
+                )",
+                params![
+                    hop.hop_id,
+                    trace.trace_id,
+                    i64::from(hop.ttl),
+                    hop.hop_ip,
+                    hop.rdns_hostname,
+                    hop.rtt_min_ms,
+                    hop.rtt_avg_ms,
+                    hop.rtt_max_ms,
+                    i64::from(hop.probes_sent),
+                    i64::from(hop.probes_received),
+                    i64::from(hop.is_unknown_hop),
+                    hop.asn.map(i64::from),
+                    hop.as_org,
+                    geo_json,
+                    hop.estimated_cable,
+                    hop.ixp_name,
+                    confidence_to_str(hop.confidence),
+                ],
+            )
+            .map_err(db_err)?;
+
+            if let Some(geo) = &hop.geo {
+                upsert_geo_record_conn(&tx, geo)?;
+            }
+        }
+
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Reads a [`RouteTrace`] with all ordered hops by `trace_id`.
+    pub fn get_route_trace(&self, trace_id: &str) -> Result<Option<RouteTrace>, CoreError> {
+        let conn = self.lock_conn()?;
+        let Some(mut trace) = conn
+            .query_row(
+                "SELECT trace_id, session_id, flow_id, target_ip, target_host, probe_protocol,
+                        tcp_reachable, tcp_probe_port, tcp_connect_ms, max_hops, reached_target,
+                        asymmetric_divergence, divergence_note, started_at_ns, ended_at_ns, source
+                 FROM route_traces
+                 WHERE trace_id = ?1",
+                params![trace_id],
+                row_to_route_trace,
+            )
+            .optional()
+            .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        trace.hops = load_hops_for_trace_conn(&conn, &trace.trace_id)?;
+        Ok(Some(trace))
+    }
+
+    /// Lists recent [`RouteTrace`] runs ordered newest-first.
+    pub fn list_route_traces(&self, limit: Option<u32>) -> Result<Vec<RouteTrace>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_limit = i64::from(limit.unwrap_or(50).min(500));
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT trace_id, session_id, flow_id, target_ip, target_host, probe_protocol,
+                        tcp_reachable, tcp_probe_port, tcp_connect_ms, max_hops, reached_target,
+                        asymmetric_divergence, divergence_note, started_at_ns, ended_at_ns, source
+                 FROM route_traces
+                 ORDER BY started_at_ns DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![row_limit], row_to_route_trace)
+            .map_err(db_err)?;
+        let mut traces = collect_rows(rows)?;
+        for trace in &mut traces {
+            trace.hops = load_hops_for_trace_conn(&conn, &trace.trace_id)?;
+        }
+        Ok(traces)
+    }
+
+    /// Appends a newly detected LAN ARP/NDP IP-to-MAC conflict record.
+    pub fn append_arp_conflict(&self, conflict: &ArpConflict) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO arp_conflicts (
+                conflict_id, interface_luid, interface_alias, ip_address,
+                previous_mac, observed_mac, detected_at_ns, source, confidence
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                conflict.conflict_id,
+                u64_to_i64(conflict.interface_luid)?,
+                conflict.interface_alias,
+                conflict.ip_address,
+                conflict.previous_mac,
+                conflict.observed_mac,
+                conflict.detected_at_ns,
+                conflict.source,
+                confidence_to_str(conflict.confidence),
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists recorded LAN ARP/NDP conflicts ordered newest-first.
+    pub fn list_arp_conflicts(&self, limit: Option<u32>) -> Result<Vec<ArpConflict>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_limit = i64::from(limit.unwrap_or(100).min(1000));
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT conflict_id, interface_luid, interface_alias, ip_address,
+                        previous_mac, observed_mac, detected_at_ns, source, confidence
+                 FROM arp_conflicts
+                 ORDER BY detected_at_ns DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![row_limit], row_to_arp_conflict)
+            .map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Replaces persisted topology snapshot [`Device`] and [`LinkRecord`] rows atomically.
+    pub fn replace_topology_snapshot(
+        &self,
+        devices: &[Device],
+        links: &[LinkRecord],
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute_batch("DELETE FROM links; DELETE FROM devices;")
+            .map_err(db_err)?;
+
+        for dev in devices {
+            tx.execute(
+                "INSERT INTO devices (
+                    device_id, device_type, name, vendor, model,
+                    mac_addresses_json, ips_json, rdns_hostname, asn, as_org,
+                    country, discovery_method, confidence, first_seen_ns, last_seen_ns,
+                    missing_notes_json
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16
+                )",
+                params![
+                    dev.device_id,
+                    device_type_to_str(dev.device_type),
+                    dev.name,
+                    dev.vendor,
+                    dev.model,
+                    serde_json::to_string(&dev.mac_addresses)?,
+                    serde_json::to_string(&dev.ips)?,
+                    dev.rdns_hostname,
+                    dev.asn.map(i64::from),
+                    dev.as_org,
+                    dev.country,
+                    dev.discovery_method,
+                    confidence_to_str(dev.confidence),
+                    dev.first_seen_ns,
+                    dev.last_seen_ns,
+                    serde_json::to_string(&dev.missing_notes)?,
+                ],
+            )
+            .map_err(db_err)?;
+        }
+
+        for link in links {
+            tx.execute(
+                "INSERT INTO links (
+                    link_id, layer, src_device_id, dst_device_id, medium,
+                    status, rtt_ms, estimated, cable_name, confidence, source
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    link.link_id,
+                    topology_layer_to_str(link.layer),
+                    link.src_device_id,
+                    link.dst_device_id,
+                    link.medium,
+                    link_status_to_str(link.status),
+                    link.rtt_ms,
+                    i64::from(link.estimated),
+                    link.cable_name,
+                    confidence_to_str(link.confidence),
+                    link.source,
+                ],
+            )
+            .map_err(db_err)?;
+        }
+
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists persisted topology [`Device`] rows.
+    pub fn list_devices(&self) -> Result<Vec<Device>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT device_id, device_type, name, vendor, model,
+                        mac_addresses_json, ips_json, rdns_hostname, asn, as_org,
+                        country, discovery_method, confidence, first_seen_ns, last_seen_ns,
+                        missing_notes_json
+                 FROM devices
+                 ORDER BY rowid ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_device).map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Lists persisted topology [`LinkRecord`] rows.
+    pub fn list_links(&self) -> Result<Vec<LinkRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT link_id, layer, src_device_id, dst_device_id, medium,
+                        status, rtt_ms, estimated, cable_name, confidence, source
+                 FROM links
+                 ORDER BY rowid ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_link).map_err(db_err)?;
+        collect_rows(rows)
+    }
+
     /// Deletes all captured/imported session telemetry while preserving settings and audit logs.
     pub fn reset_session_data(&self) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
@@ -751,7 +1095,13 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         tx.execute_batch(
-            "DELETE FROM http_requests;
+            "DELETE FROM links;
+             DELETE FROM devices;
+             DELETE FROM geo_cache;
+             DELETE FROM route_hops;
+             DELETE FROM route_traces;
+             DELETE FROM arp_conflicts;
+             DELETE FROM http_requests;
              DELETE FROM tls_sessions;
              DELETE FROM dns_events;
              DELETE FROM packets;
@@ -922,6 +1272,16 @@ fn validate_settings(settings: &AppSettings) -> Result<(), CoreError> {
             "in_ram_snaplen must be >= {MIN_IN_RAM_SNAPLEN} bytes"
         )));
     }
+    if settings.traceroute_max_hops == 0 || settings.traceroute_max_hops > 64 {
+        return Err(CoreError::InvalidConfig(
+            "traceroute_max_hops must be between 1 and 64".to_string(),
+        ));
+    }
+    if settings.traceroute_timeout_ms < 100 || settings.traceroute_timeout_ms > 10_000 {
+        return Err(CoreError::InvalidConfig(
+            "traceroute_timeout_ms must be between 100 and 10000 ms".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -1088,6 +1448,125 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), CoreError> {
          CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(timestamp_ns DESC);",
     )
     .map_err(db_err)?;
+
+    let schema_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(db_err)?;
+
+    if schema_version < 2 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS devices (
+                 device_id TEXT PRIMARY KEY,
+                 device_type TEXT NOT NULL,
+                 name TEXT,
+                 vendor TEXT,
+                 model TEXT,
+                 mac_addresses_json TEXT NOT NULL,
+                 ips_json TEXT NOT NULL,
+                 rdns_hostname TEXT,
+                 asn INTEGER,
+                 as_org TEXT,
+                 country TEXT,
+                 discovery_method TEXT NOT NULL,
+                 confidence TEXT NOT NULL,
+                 first_seen_ns INTEGER NOT NULL,
+                 last_seen_ns INTEGER NOT NULL,
+                 missing_notes_json TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS links (
+                 link_id TEXT PRIMARY KEY,
+                 layer TEXT NOT NULL,
+                 src_device_id TEXT NOT NULL,
+                 dst_device_id TEXT NOT NULL,
+                 medium TEXT,
+                 status TEXT NOT NULL,
+                 rtt_ms REAL,
+                 estimated INTEGER NOT NULL DEFAULT 0,
+                 cable_name TEXT,
+                 confidence TEXT NOT NULL,
+                 source TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS geo_cache (
+                 ip TEXT PRIMARY KEY,
+                 lat REAL,
+                 lon REAL,
+                 accuracy_radius_km INTEGER,
+                 country TEXT,
+                 city TEXT,
+                 asn INTEGER,
+                 as_org TEXT,
+                 cdn_provider TEXT,
+                 ixp_name TEXT,
+                 is_anycast_or_cdn INTEGER NOT NULL DEFAULT 0,
+                 is_private_or_reserved INTEGER NOT NULL DEFAULT 0,
+                 source TEXT NOT NULL,
+                 confidence TEXT NOT NULL,
+                 observed_at_ns INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS route_traces (
+                 trace_id TEXT PRIMARY KEY,
+                 session_id TEXT REFERENCES capture_sessions(session_id) ON DELETE SET NULL,
+                 flow_id TEXT REFERENCES flows(flow_id) ON DELETE SET NULL,
+                 target_ip TEXT NOT NULL,
+                 target_host TEXT,
+                 probe_protocol TEXT NOT NULL,
+                 tcp_reachable INTEGER,
+                 tcp_probe_port INTEGER,
+                 tcp_connect_ms REAL,
+                 max_hops INTEGER NOT NULL,
+                 reached_target INTEGER NOT NULL DEFAULT 0,
+                 asymmetric_divergence INTEGER NOT NULL DEFAULT 0,
+                 divergence_note TEXT,
+                 started_at_ns INTEGER NOT NULL,
+                 ended_at_ns INTEGER NOT NULL,
+                 source TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS route_hops (
+                 hop_id TEXT PRIMARY KEY,
+                 trace_id TEXT NOT NULL REFERENCES route_traces(trace_id) ON DELETE CASCADE,
+                 ttl INTEGER NOT NULL,
+                 hop_ip TEXT,
+                 rdns_hostname TEXT,
+                 rtt_min_ms REAL,
+                 rtt_avg_ms REAL,
+                 rtt_max_ms REAL,
+                 probes_sent INTEGER NOT NULL,
+                 probes_received INTEGER NOT NULL,
+                 is_unknown_hop INTEGER NOT NULL DEFAULT 0,
+                 asn INTEGER,
+                 as_org TEXT,
+                 geo_json TEXT,
+                 estimated_cable TEXT,
+                 ixp_name TEXT,
+                 confidence TEXT NOT NULL,
+                 UNIQUE(trace_id, ttl)
+             );
+
+             CREATE TABLE IF NOT EXISTS arp_conflicts (
+                 conflict_id TEXT PRIMARY KEY,
+                 interface_luid INTEGER NOT NULL,
+                 interface_alias TEXT NOT NULL,
+                 ip_address TEXT NOT NULL,
+                 previous_mac TEXT NOT NULL,
+                 observed_mac TEXT NOT NULL,
+                 detected_at_ns INTEGER NOT NULL,
+                 source TEXT NOT NULL,
+                 confidence TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_route_traces_started ON route_traces(started_at_ns DESC);
+             CREATE INDEX IF NOT EXISTS idx_route_traces_target ON route_traces(target_ip);
+             CREATE INDEX IF NOT EXISTS idx_route_hops_trace_ttl ON route_hops(trace_id, ttl);
+             CREATE INDEX IF NOT EXISTS idx_arp_conflicts_ts ON arp_conflicts(detected_at_ns DESC);
+
+             PRAGMA user_version = 2;",
+        )
+        .map_err(db_err)?;
+    }
 
     Ok(())
 }
@@ -1981,6 +2460,307 @@ fn parse_direction(s: &str) -> rusqlite::Result<Direction> {
     }
 }
 
+fn upsert_geo_record_conn(conn: &Connection, geo: &GeoRecord) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO geo_cache (
+            ip, lat, lon, accuracy_radius_km, country, city, asn, as_org,
+            cdn_provider, ixp_name, is_anycast_or_cdn, is_private_or_reserved,
+            source, confidence, observed_at_ns
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ON CONFLICT(ip) DO UPDATE SET
+            lat = COALESCE(excluded.lat, geo_cache.lat),
+            lon = COALESCE(excluded.lon, geo_cache.lon),
+            accuracy_radius_km = COALESCE(excluded.accuracy_radius_km, geo_cache.accuracy_radius_km),
+            country = COALESCE(excluded.country, geo_cache.country),
+            city = COALESCE(excluded.city, geo_cache.city),
+            asn = COALESCE(excluded.asn, geo_cache.asn),
+            as_org = COALESCE(excluded.as_org, geo_cache.as_org),
+            cdn_provider = COALESCE(excluded.cdn_provider, geo_cache.cdn_provider),
+            ixp_name = COALESCE(excluded.ixp_name, geo_cache.ixp_name),
+            is_anycast_or_cdn = excluded.is_anycast_or_cdn,
+            is_private_or_reserved = excluded.is_private_or_reserved,
+            source = excluded.source,
+            confidence = excluded.confidence,
+            observed_at_ns = excluded.observed_at_ns",
+        params![
+            geo.ip,
+            geo.lat,
+            geo.lon,
+            geo.accuracy_radius_km.map(i64::from),
+            geo.country,
+            geo.city,
+            geo.asn.map(i64::from),
+            geo.as_org,
+            geo.cdn_provider,
+            geo.ixp_name,
+            i64::from(geo.is_anycast_or_cdn),
+            i64::from(geo.is_private_or_reserved),
+            geo.source,
+            confidence_to_str(geo.confidence),
+            geo.observed_at_ns,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn load_hops_for_trace_conn(conn: &Connection, trace_id: &str) -> Result<Vec<RouteHop>, CoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT hop_id, trace_id, ttl, hop_ip, rdns_hostname,
+                    rtt_min_ms, rtt_avg_ms, rtt_max_ms, probes_sent, probes_received,
+                    is_unknown_hop, asn, as_org, geo_json, estimated_cable,
+                    ixp_name, confidence
+             FROM route_hops
+             WHERE trace_id = ?1
+             ORDER BY ttl ASC",
+        )
+        .map_err(db_err)?;
+    let rows = stmt.query_map(params![trace_id], row_to_route_hop).map_err(db_err)?;
+    collect_rows(rows)
+}
+
+fn row_to_geo_record(row: &Row<'_>) -> rusqlite::Result<GeoRecord> {
+    let acc_opt: Option<i64> = row.get(3)?;
+    let asn_opt: Option<i64> = row.get(6)?;
+    let anycast_i: i64 = row.get(10)?;
+    let priv_i: i64 = row.get(11)?;
+    let conf_s: String = row.get(13)?;
+    Ok(GeoRecord {
+        ip: row.get(0)?,
+        lat: row.get(1)?,
+        lon: row.get(2)?,
+        accuracy_radius_km: acc_opt.and_then(|v| u32::try_from(v).ok()),
+        country: row.get(4)?,
+        city: row.get(5)?,
+        asn: asn_opt.and_then(|v| u32::try_from(v).ok()),
+        as_org: row.get(7)?,
+        cdn_provider: row.get(8)?,
+        ixp_name: row.get(9)?,
+        is_anycast_or_cdn: anycast_i != 0,
+        is_private_or_reserved: priv_i != 0,
+        source: row.get(12)?,
+        confidence: parse_confidence(&conf_s)?,
+        observed_at_ns: row.get(14)?,
+    })
+}
+
+fn row_to_route_trace(row: &Row<'_>) -> rusqlite::Result<RouteTrace> {
+    let proto_s: String = row.get(5)?;
+    let tcp_reach_i: Option<i64> = row.get(6)?;
+    let tcp_port_i: Option<i64> = row.get(7)?;
+    let max_hops_i: i64 = row.get(9)?;
+    let reached_i: i64 = row.get(10)?;
+    let diverged_i: i64 = row.get(11)?;
+    Ok(RouteTrace {
+        trace_id: row.get(0)?,
+        session_id: row.get(1)?,
+        flow_id: row.get(2)?,
+        target_ip: row.get(3)?,
+        target_host: row.get(4)?,
+        probe_protocol: parse_probe_protocol(&proto_s)?,
+        tcp_reachable: tcp_reach_i.map(|v| v != 0),
+        tcp_probe_port: tcp_port_i.and_then(|v| u16::try_from(v).ok()),
+        tcp_connect_ms: row.get(8)?,
+        max_hops: u8::try_from(max_hops_i).unwrap_or(30),
+        reached_target: reached_i != 0,
+        asymmetric_divergence: diverged_i != 0,
+        divergence_note: row.get(12)?,
+        started_at_ns: row.get(13)?,
+        ended_at_ns: row.get(14)?,
+        source: row.get(15)?,
+        hops: Vec::new(),
+    })
+}
+
+fn row_to_route_hop(row: &Row<'_>) -> rusqlite::Result<RouteHop> {
+    let ttl_i: i64 = row.get(2)?;
+    let sent_i: i64 = row.get(8)?;
+    let recv_i: i64 = row.get(9)?;
+    let unknown_i: i64 = row.get(10)?;
+    let asn_opt: Option<i64> = row.get(11)?;
+    let geo_json: Option<String> = row.get(13)?;
+    let geo = match geo_json {
+        Some(raw) => serde_json::from_str(&raw).map_err(from_sql_other)?,
+        None => None,
+    };
+    let conf_s: String = row.get(16)?;
+    Ok(RouteHop {
+        hop_id: row.get(0)?,
+        trace_id: row.get(1)?,
+        ttl: u8::try_from(ttl_i).unwrap_or(0),
+        hop_ip: row.get(3)?,
+        rdns_hostname: row.get(4)?,
+        rtt_min_ms: row.get(5)?,
+        rtt_avg_ms: row.get(6)?,
+        rtt_max_ms: row.get(7)?,
+        probes_sent: u8::try_from(sent_i).unwrap_or(0),
+        probes_received: u8::try_from(recv_i).unwrap_or(0),
+        is_unknown_hop: unknown_i != 0,
+        asn: asn_opt.and_then(|v| u32::try_from(v).ok()),
+        as_org: row.get(12)?,
+        geo,
+        estimated_cable: row.get(14)?,
+        ixp_name: row.get(15)?,
+        confidence: parse_confidence(&conf_s)?,
+    })
+}
+
+fn row_to_arp_conflict(row: &Row<'_>) -> rusqlite::Result<ArpConflict> {
+    let luid_i: i64 = row.get(1)?;
+    let conf_s: String = row.get(8)?;
+    Ok(ArpConflict {
+        conflict_id: row.get(0)?,
+        interface_luid: row_i64_to_u64(luid_i)?,
+        interface_alias: row.get(2)?,
+        ip_address: row.get(3)?,
+        previous_mac: row.get(4)?,
+        observed_mac: row.get(5)?,
+        detected_at_ns: row.get(6)?,
+        source: row.get(7)?,
+        confidence: parse_confidence(&conf_s)?,
+    })
+}
+
+fn row_to_device(row: &Row<'_>) -> rusqlite::Result<Device> {
+    let dtype_s: String = row.get(1)?;
+    let mac_json: String = row.get(5)?;
+    let ips_json: String = row.get(6)?;
+    let asn_opt: Option<i64> = row.get(8)?;
+    let conf_s: String = row.get(12)?;
+    let notes_json: String = row.get(15)?;
+    Ok(Device {
+        device_id: row.get(0)?,
+        device_type: parse_device_type(&dtype_s)?,
+        name: row.get(2)?,
+        vendor: row.get(3)?,
+        model: row.get(4)?,
+        mac_addresses: serde_json::from_str(&mac_json).map_err(from_sql_other)?,
+        ips: serde_json::from_str(&ips_json).map_err(from_sql_other)?,
+        rdns_hostname: row.get(7)?,
+        asn: asn_opt.and_then(|v| u32::try_from(v).ok()),
+        as_org: row.get(9)?,
+        country: row.get(10)?,
+        discovery_method: row.get(11)?,
+        confidence: parse_confidence(&conf_s)?,
+        first_seen_ns: row.get(13)?,
+        last_seen_ns: row.get(14)?,
+        missing_notes: serde_json::from_str(&notes_json).map_err(from_sql_other)?,
+    })
+}
+
+fn row_to_link(row: &Row<'_>) -> rusqlite::Result<LinkRecord> {
+    let layer_s: String = row.get(1)?;
+    let status_s: String = row.get(5)?;
+    let est_i: i64 = row.get(7)?;
+    let conf_s: String = row.get(9)?;
+    Ok(LinkRecord {
+        link_id: row.get(0)?,
+        layer: parse_topology_layer(&layer_s)?,
+        src_device_id: row.get(2)?,
+        dst_device_id: row.get(3)?,
+        medium: row.get(4)?,
+        status: parse_link_status(&status_s)?,
+        rtt_ms: row.get(6)?,
+        estimated: est_i != 0,
+        cable_name: row.get(8)?,
+        confidence: parse_confidence(&conf_s)?,
+        source: row.get(10)?,
+    })
+}
+
+fn device_type_to_str(dt: DeviceType) -> &'static str {
+    match dt {
+        DeviceType::LocalHost => "local_host",
+        DeviceType::Adapter => "adapter",
+        DeviceType::Router => "router",
+        DeviceType::Gateway => "gateway",
+        DeviceType::LanNeighbor => "lan_neighbor",
+        DeviceType::TransitHop => "transit_hop",
+        DeviceType::InternetExchange => "internet_exchange",
+        DeviceType::CdnEdge => "cdn_edge",
+        DeviceType::CloudServer => "cloud_server",
+        DeviceType::Unknown => "unknown",
+    }
+}
+
+fn parse_device_type(s: &str) -> rusqlite::Result<DeviceType> {
+    match s {
+        "local_host" => Ok(DeviceType::LocalHost),
+        "adapter" => Ok(DeviceType::Adapter),
+        "router" => Ok(DeviceType::Router),
+        "gateway" => Ok(DeviceType::Gateway),
+        "lan_neighbor" => Ok(DeviceType::LanNeighbor),
+        "transit_hop" => Ok(DeviceType::TransitHop),
+        "internet_exchange" => Ok(DeviceType::InternetExchange),
+        "cdn_edge" => Ok(DeviceType::CdnEdge),
+        "cloud_server" => Ok(DeviceType::CloudServer),
+        "unknown" => Ok(DeviceType::Unknown),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown device_type: {s}"),
+        ))),
+    }
+}
+
+fn topology_layer_to_str(layer: TopologyLayer) -> &'static str {
+    match layer {
+        TopologyLayer::Physical => "physical",
+        TopologyLayer::Network => "network",
+        TopologyLayer::Service => "service",
+    }
+}
+
+fn parse_topology_layer(s: &str) -> rusqlite::Result<TopologyLayer> {
+    match s {
+        "physical" => Ok(TopologyLayer::Physical),
+        "network" => Ok(TopologyLayer::Network),
+        "service" => Ok(TopologyLayer::Service),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown topology_layer: {s}"),
+        ))),
+    }
+}
+
+fn link_status_to_str(status: LinkStatus) -> &'static str {
+    match status {
+        LinkStatus::Up => "up",
+        LinkStatus::Down => "down",
+        LinkStatus::Unknown => "unknown",
+    }
+}
+
+fn parse_link_status(s: &str) -> rusqlite::Result<LinkStatus> {
+    match s {
+        "up" => Ok(LinkStatus::Up),
+        "down" => Ok(LinkStatus::Down),
+        "unknown" => Ok(LinkStatus::Unknown),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown link_status: {s}"),
+        ))),
+    }
+}
+
+fn probe_protocol_to_str(proto: ProbeProtocol) -> &'static str {
+    match proto {
+        ProbeProtocol::Icmp => "icmp",
+        ProbeProtocol::RipeAtlas => "ripe_atlas",
+    }
+}
+
+fn parse_probe_protocol(s: &str) -> rusqlite::Result<ProbeProtocol> {
+    match s {
+        "icmp" => Ok(ProbeProtocol::Icmp),
+        "ripe_atlas" => Ok(ProbeProtocol::RipeAtlas),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown probe_protocol: {s}"),
+        ))),
+    }
+}
+
 fn confidence_to_str(conf: Confidence) -> &'static str {
     match conf {
         Confidence::Exact => "exact",
@@ -2646,6 +3426,211 @@ mod tests {
         done.store(true, Ordering::Release);
         reader_handle.join().unwrap();
         drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_v2_migration_preserves_stage1_data_and_round_trips_stage2_records() {
+        let dir = std::env::temp_dir().join(format!("netpath_v2_mig_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("stage1.db");
+
+        // Create a Stage 1 database at user_version = 1 with persisted session + flow rows.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE capture_sessions (
+                     session_id TEXT PRIMARY KEY,
+                     mode TEXT NOT NULL,
+                     adapters_json TEXT NOT NULL,
+                     privacy_mode TEXT NOT NULL,
+                     source_file_path TEXT,
+                     source_file_sha256 TEXT,
+                     source_file_len INTEGER,
+                     started_at_ns INTEGER NOT NULL,
+                     ended_at_ns INTEGER
+                 );
+                 CREATE TABLE flows (
+                     flow_id TEXT PRIMARY KEY,
+                     session_id TEXT NOT NULL REFERENCES capture_sessions(session_id) ON DELETE CASCADE,
+                     interface_name TEXT NOT NULL,
+                     protocol TEXT NOT NULL,
+                     src_ip TEXT NOT NULL,
+                     dst_ip TEXT NOT NULL,
+                     src_port INTEGER NOT NULL,
+                     dst_port INTEGER NOT NULL,
+                     start_ns INTEGER NOT NULL,
+                     end_ns INTEGER NOT NULL,
+                     bytes_tx INTEGER NOT NULL,
+                     bytes_rx INTEGER NOT NULL,
+                     packet_count INTEGER NOT NULL,
+                     retransmits INTEGER NOT NULL,
+                     handshake_rtt_ms REAL,
+                     tcp_state TEXT,
+                     process_id INTEGER,
+                     process_name TEXT,
+                     attribution_source TEXT,
+                     attribution_confidence TEXT NOT NULL,
+                     dns_event_id TEXT,
+                     dns_confidence TEXT,
+                     tls_sni TEXT
+                 );
+                 INSERT INTO capture_sessions (
+                     session_id, mode, adapters_json, privacy_mode,
+                     source_file_path, source_file_sha256, source_file_len,
+                     started_at_ns, ended_at_ns
+                 ) VALUES ('s1', 'pcap_import', '[]', 'metadata_first', NULL, NULL, NULL, 100, 200);
+                 INSERT INTO flows (
+                     flow_id, session_id, interface_name, protocol,
+                     src_ip, dst_ip, src_port, dst_port,
+                     start_ns, end_ns, bytes_tx, bytes_rx, packet_count, retransmits,
+                     handshake_rtt_ms, tcp_state, process_id, process_name,
+                     attribution_source, attribution_confidence, dns_event_id, dns_confidence, tls_sni
+                 ) VALUES ('f1', 's1', 'Wi-Fi', 'TCP', '10.0.0.2', '1.1.1.1', 50000, 443, 100, 200, 10, 20, 2, 0, NULL, NULL, NULL, NULL, NULL, 'unknown', NULL, NULL, NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 2);
+        }
+
+        // Stage 1 records must survive migration intact.
+        assert!(store.get_session("s1").unwrap().is_some());
+        assert_eq!(
+            store.list_flows(Some("s1"), &FlowFilter::default()).unwrap().len(),
+            1
+        );
+
+        let geo_no_coords = GeoRecord {
+            ip: "1.1.1.1".to_string(),
+            lat: None,
+            lon: None,
+            accuracy_radius_km: None,
+            country: Some("AU".to_string()),
+            city: None,
+            asn: Some(13335),
+            as_org: Some("Cloudflare".to_string()),
+            cdn_provider: Some("Cloudflare".to_string()),
+            ixp_name: None,
+            is_anycast_or_cdn: true,
+            is_private_or_reserved: false,
+            source: "offline_cdn_catalog".to_string(),
+            confidence: Confidence::Estimated,
+            observed_at_ns: 300,
+        };
+        store.upsert_geo_record(&geo_no_coords).unwrap();
+        let fetched_geo = store.get_geo_record("1.1.1.1").unwrap().unwrap();
+        assert_eq!(fetched_geo.lat, None);
+        assert_eq!(fetched_geo.lon, None);
+
+        let mut unknown = RouteHop::unknown_hop("t1", 1);
+        unknown.probes_sent = 3;
+        let trace = RouteTrace {
+            trace_id: "t1".to_string(),
+            session_id: Some("s1".to_string()),
+            flow_id: Some("f1".to_string()),
+            target_ip: "1.1.1.1".to_string(),
+            target_host: Some("one.one.one.one".to_string()),
+            probe_protocol: ProbeProtocol::Icmp,
+            tcp_reachable: Some(true),
+            tcp_probe_port: Some(443),
+            tcp_connect_ms: Some(11.5),
+            max_hops: 30,
+            reached_target: true,
+            asymmetric_divergence: true,
+            divergence_note: Some("External probe differs".to_string()),
+            started_at_ns: 1000,
+            ended_at_ns: 2000,
+            source: "windows_icmp".to_string(),
+            hops: vec![
+                unknown,
+                RouteHop {
+                    hop_id: "h2".to_string(),
+                    trace_id: "t1".to_string(),
+                    ttl: 2,
+                    hop_ip: Some("1.1.1.1".to_string()),
+                    rdns_hostname: Some("one.one.one.one".to_string()),
+                    rtt_min_ms: Some(9.0),
+                    rtt_avg_ms: Some(10.0),
+                    rtt_max_ms: Some(11.0),
+                    probes_sent: 3,
+                    probes_received: 3,
+                    is_unknown_hop: false,
+                    asn: Some(13335),
+                    as_org: Some("Cloudflare".to_string()),
+                    geo: Some(geo_no_coords),
+                    estimated_cable: Some("INDIGO-West (Estimated Cable Path)".to_string()),
+                    ixp_name: None,
+                    confidence: Confidence::Verified,
+                },
+            ],
+        };
+        store.save_route_trace(&trace).unwrap();
+        let loaded_trace = store.get_route_trace("t1").unwrap().unwrap();
+        assert_eq!(loaded_trace.hops.len(), 2);
+        assert!(loaded_trace.hops[0].is_unknown_hop);
+        assert_eq!(loaded_trace.hops[0].hop_ip, None);
+        assert!(loaded_trace.asymmetric_divergence);
+        assert_eq!(store.list_route_traces(None).unwrap().len(), 1);
+
+        let conflict = ArpConflict {
+            conflict_id: "c1".to_string(),
+            interface_luid: 42,
+            interface_alias: "Wi-Fi".to_string(),
+            ip_address: "192.168.1.1".to_string(),
+            previous_mac: "00:11:22:33:44:55".to_string(),
+            observed_mac: "aa:bb:cc:dd:ee:ff".to_string(),
+            detected_at_ns: 500,
+            source: "iphelper_arp".to_string(),
+            confidence: Confidence::Verified,
+        };
+        store.append_arp_conflict(&conflict).unwrap();
+        assert_eq!(store.list_arp_conflicts(None).unwrap(), vec![conflict]);
+
+        let dev = Device {
+            device_id: "ip:1.1.1.1".to_string(),
+            device_type: DeviceType::CdnEdge,
+            name: Some("Cloudflare".to_string()),
+            vendor: None,
+            model: None,
+            mac_addresses: vec![],
+            ips: vec!["1.1.1.1".to_string()],
+            rdns_hostname: Some("one.one.one.one".to_string()),
+            asn: Some(13335),
+            as_org: Some("Cloudflare".to_string()),
+            country: Some("AU".to_string()),
+            discovery_method: "windows_icmp".to_string(),
+            confidence: Confidence::Verified,
+            first_seen_ns: 1000,
+            last_seen_ns: 2000,
+            missing_notes: vec![],
+        };
+        let link = LinkRecord {
+            link_id: "l1".to_string(),
+            layer: TopologyLayer::Network,
+            src_device_id: "host:local".to_string(),
+            dst_device_id: "ip:1.1.1.1".to_string(),
+            medium: Some("ICMP".to_string()),
+            status: LinkStatus::Up,
+            rtt_ms: Some(10.0),
+            estimated: true,
+            cable_name: Some("INDIGO-West (Estimated Cable Path)".to_string()),
+            confidence: Confidence::Estimated,
+            source: "windows_icmp".to_string(),
+        };
+        store
+            .replace_topology_snapshot(std::slice::from_ref(&dev), std::slice::from_ref(&link))
+            .unwrap();
+        assert_eq!(store.list_devices().unwrap(), vec![dev]);
+        assert_eq!(store.list_links().unwrap(), vec![link]);
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

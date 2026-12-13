@@ -37,6 +37,14 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::reset_session_data,
+            commands::discover_lan,
+            commands::trace_route,
+            commands::list_route_traces,
+            commands::get_route_trace,
+            commands::enrich_ip_online,
+            commands::query_ripe_atlas,
+            commands::get_topology,
+            commands::get_submarine_cables,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build NETPATH EXPLORER Tauri application");

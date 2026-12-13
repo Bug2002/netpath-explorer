@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use netpath_core::{
     AdapterCaptureConfig, AdapterInfo, AppSettings, AuditLogEntry, CaptureSession, CoreError,
-    FlowEvidence, FlowFilter, FlowRecord, PacketFilter, PacketRecord, SocketSnapshot,
+    FlowEvidence, FlowFilter, FlowRecord, GeoRecord, LanDiscoverySnapshot, PacketFilter,
+    PacketRecord, RouteTrace, SocketSnapshot, SubmarineCable, TopologyGraph,
 };
 use tauri::{AppHandle, State};
 
@@ -151,4 +152,78 @@ pub async fn update_settings(
 #[tauri::command]
 pub async fn reset_session_data(state: State<'_, AppState>) -> Result<(), String> {
     state.reset_session_data().await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn discover_lan(state: State<'_, AppState>) -> Result<LanDiscoverySnapshot, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.discover_lan()).await
+}
+
+#[tauri::command]
+pub async fn trace_route(
+    state: State<'_, AppState>,
+    target: String,
+    tcp_port: Option<u16>,
+    session_id: Option<String>,
+    flow_id: Option<String>,
+) -> Result<RouteTrace, String> {
+    state
+        .trace_route(target, tcp_port, session_id, flow_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_route_traces(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<RouteTrace>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_route_traces(limit)).await
+}
+
+#[tauri::command]
+pub async fn get_route_trace(
+    state: State<'_, AppState>,
+    trace_id: String,
+) -> Result<Option<RouteTrace>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.get_route_trace(&trace_id)).await
+}
+
+#[tauri::command]
+pub async fn enrich_ip_online(
+    state: State<'_, AppState>,
+    ip: String,
+) -> Result<GeoRecord, String> {
+    state.enrich_ip_online(ip).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn query_ripe_atlas(
+    state: State<'_, AppState>,
+    target_ip: String,
+    local_trace_id: Option<String>,
+) -> Result<Vec<RouteTrace>, String> {
+    state
+        .query_ripe_atlas(target_ip, local_trace_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn get_topology(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<TopologyGraph, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.get_topology(session_id.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn get_submarine_cables(
+    state: State<'_, AppState>,
+) -> Result<Vec<SubmarineCable>, String> {
+    Ok(state.get_submarine_cables())
 }

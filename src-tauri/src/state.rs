@@ -4,28 +4,32 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netpath_core::{
-    capture_dir_stats, detect_tshark_path, dissect_frame, import_pcap_file,
-    inspect_packet_with_tshark_with_override, list_local_ips_and_macs, poll_interface_counters,
-    poll_sockets_and_processes, read_packet_bytes, sanitize_frame_for_disk,
-    server_perform_handshake, strip_windows_verbatim_prefix, write_frame, zeroize_string,
-    AdapterCaptureConfig, AdapterCaptureStats, AdapterInfo, AppSettings, AuditLogEntry,
-    CaptureMode, CaptureSession, Confidence, CoreError, DecodedLayers, FlowCorrelator,
-    FlowEvidence, FlowFilter, FlowRecord, InterfaceThroughput, LayerField, LinkType, PacketFilter,
+    build_topology_graph, capture_dir_stats, detect_tshark_path, detect_trace_divergence,
+    discover_lan_state, dissect_frame, enrich_online_rdap_ripestat, import_pcap_file,
+    inspect_packet_with_tshark_with_override, is_public_routable, list_local_ips_and_macs,
+    poll_interface_counters, poll_sockets_and_processes, query_ripe_atlas_for_target,
+    read_packet_bytes, sanitize_frame_for_disk, server_perform_handshake,
+    strip_windows_verbatim_prefix, submarine_cables, traceroute_target, write_frame,
+    zeroize_string, AdapterCaptureConfig, AdapterCaptureStats, AdapterInfo, AppSettings,
+    ArpConflictTracker, AuditLogEntry, CaptureMode, CaptureSession, Confidence, CoreError,
+    DecodedLayers, EnrichmentEngine, FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord,
+    GeoRecord, InterfaceThroughput, LanDiscoverySnapshot, LayerField, LinkType, PacketFilter,
     PacketReadResult, PacketRecord, PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord,
-    ProcessTalker, ProtocolLayer, RemoteTalker, SensorHealth, SocketSnapshot, SqliteStore,
-    SysmonEventKind, ThroughputBucket,
+    ProcessTalker, ProtocolLayer, RemoteTalker, RouteTrace, SensorHealth, SocketSnapshot,
+    SqliteStore, SubmarineCable, SysmonEventKind, ThroughputBucket, TopologyBuildInput,
+    TopologyGraph, TracerouteConfig,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tokio::io::WriteHalf;
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Semaphore};
 use uuid::Uuid;
 
 #[cfg(windows)]
@@ -48,6 +52,7 @@ const STOP_CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const STOP_GRACE_TIMEOUT: Duration = Duration::from_millis(2500);
 const LIST_ADAPTERS_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPE_EVENT_CHANNEL_CAPACITY: usize = 4096;
+const MAX_ACTIVE_PROBE_TASKS: usize = 8;
 
 /// Complete dashboard snapshot returned to the Live Network Monitor and Top Status Rail.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,6 +114,7 @@ struct TelemetryCache {
     ip_helper_status: String,
     nic_mbps: f64,
     sockets_tx: watch::Sender<(Vec<SocketSnapshot>, Vec<ProcessRecord>)>,
+    cached_adapters: Vec<AdapterInfo>,
 }
 
 struct LiveCaptureMetrics {
@@ -173,6 +179,10 @@ struct AppStateInner {
     telemetry: Mutex<TelemetryCache>,
     live_metrics: Mutex<LiveCaptureMetrics>,
     capture_lifecycle: AsyncMutex<Option<ActiveCaptureHandle>>,
+    arp_tracker: Mutex<ArpConflictTracker>,
+    latest_lan: Mutex<Option<LanDiscoverySnapshot>>,
+    enrichment_engine: Mutex<(Option<String>, Arc<EnrichmentEngine>)>,
+    active_probe_semaphore: Arc<Semaphore>,
 }
 
 /// Shared Tauri application state managing SQLite persistence, live telemetry, and elevated capture IPC.
@@ -205,6 +215,11 @@ impl AppState {
 
         let db_path = normalized_dir.join(DB_FILE_NAME);
         let store = SqliteStore::open(&db_path)?;
+        let init_settings = store.get_settings().unwrap_or_default();
+        let initial_geo_dir = init_settings.geoip_dir.clone();
+        let initial_engine = Arc::new(EnrichmentEngine::new(
+            initial_geo_dir.as_deref().map(PathBuf::from),
+        ));
         let os_user = std::env::var("USERNAME")
             .or_else(|_| std::env::var("USER"))
             .unwrap_or_else(|_| "unknown".to_string());
@@ -227,9 +242,14 @@ impl AppState {
                     ip_helper_status: "Standby".to_string(),
                     nic_mbps: 0.0,
                     sockets_tx,
+                    cached_adapters: Vec::new(),
                 }),
                 live_metrics: Mutex::new(LiveCaptureMetrics::default()),
                 capture_lifecycle: AsyncMutex::new(None),
+                arp_tracker: Mutex::new(ArpConflictTracker::new()),
+                latest_lan: Mutex::new(None),
+                enrichment_engine: Mutex::new((initial_geo_dir, initial_engine)),
+                active_probe_semaphore: Arc::new(Semaphore::new(MAX_ACTIVE_PROBE_TASKS)),
             }),
         };
 
@@ -255,12 +275,18 @@ impl AppState {
             let mut ticker = tokio::time::interval(POLLER_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
+            let mut tick_count: u64 = 0;
 
             loop {
                 ticker.tick().await;
                 let poll_state = state.clone();
+                let tick_idx = tick_count;
+                tick_count = tick_count.wrapping_add(1);
                 let _ = tokio::task::spawn_blocking(move || {
                     poll_state.refresh_telemetry_sync();
+                    if tick_idx.is_multiple_of(20) {
+                        let _ = poll_state.discover_lan();
+                    }
                 })
                 .await;
 
@@ -779,6 +805,9 @@ impl AppState {
         }
 
         let adapters: Vec<AdapterInfo> = serde_json::from_slice(&output.stdout)?;
+        if let Ok(mut cache) = self.inner.telemetry.lock() {
+            cache.cached_adapters = adapters.clone();
+        }
         Ok(adapters)
     }
 
@@ -1530,6 +1559,14 @@ impl AppState {
     pub fn update_settings(&self, settings: AppSettings) -> Result<AppSettings, CoreError> {
         let prev = self.inner.store.get_settings()?;
         self.inner.store.save_settings(&settings)?;
+        if prev.geoip_dir != settings.geoip_dir {
+            if let Ok(mut guard) = self.inner.enrichment_engine.lock() {
+                let updated_engine = Arc::new(EnrichmentEngine::new(
+                    settings.geoip_dir.as_deref().map(PathBuf::from),
+                ));
+                *guard = (settings.geoip_dir.clone(), updated_engine);
+            }
+        }
 
         let privacy_changed = prev.privacy_mode != settings.privacy_mode;
         let action = if privacy_changed {
@@ -1551,6 +1588,10 @@ impl AppState {
                 "max_packet_rows": settings.max_packet_rows,
                 "in_ram_snaplen": settings.in_ram_snaplen,
                 "record_socket_history": settings.record_socket_history,
+                "online_enrichment_opt_in": settings.online_enrichment_opt_in,
+                "geoip_dir": settings.geoip_dir,
+                "traceroute_max_hops": settings.traceroute_max_hops,
+                "traceroute_timeout_ms": settings.traceroute_timeout_ms,
             }),
         })?;
 
@@ -1587,6 +1628,12 @@ impl AppState {
         }
 
         self.inner.store.reset_session_data()?;
+        if let Ok(mut tracker) = self.inner.arp_tracker.lock() {
+            *tracker = ArpConflictTracker::new();
+        }
+        if let Ok(mut lan) = self.inner.latest_lan.lock() {
+            *lan = None;
+        }
         if let Ok(mut metrics) = self.inner.live_metrics.lock() {
             metrics.session_sysmon_dropped.clear();
             metrics.adapters.clear();
@@ -1604,6 +1651,364 @@ impl AppState {
         })?;
 
         Ok(())
+    }
+
+    fn current_enrichment_engine(&self, geoip_dir: Option<&str>) -> Arc<EnrichmentEngine> {
+        if let Ok(mut guard) = self.inner.enrichment_engine.lock() {
+            if guard.0.as_deref() == geoip_dir {
+                return Arc::clone(&guard.1);
+            }
+            let next = Arc::new(EnrichmentEngine::new(geoip_dir.map(PathBuf::from)));
+            *guard = (geoip_dir.map(str::to_string), Arc::clone(&next));
+            return next;
+        }
+        Arc::new(EnrichmentEngine::new(geoip_dir.map(PathBuf::from)))
+    }
+
+    /// Discovers local gateways, ARP/NDP neighbors, and newly observed MAC conflicts.
+    pub fn discover_lan(&self) -> Result<LanDiscoverySnapshot, CoreError> {
+        let mut snapshot = discover_lan_state()?;
+        let new_conflicts = if let Ok(mut tracker) = self.inner.arp_tracker.lock() {
+            tracker.detect_conflicts(&snapshot.neighbors, snapshot.observed_at_ns)
+        } else {
+            Vec::new()
+        };
+
+        for conflict in &new_conflicts {
+            self.inner.store.append_arp_conflict(conflict)?;
+            self.inner.store.append_audit(&AuditLogEntry {
+                audit_id: Uuid::new_v4().to_string(),
+                timestamp_ns: now_ns(),
+                os_user: self.inner.os_user.clone(),
+                action: "arp_conflict_detected".to_string(),
+                details_json: serde_json::json!({
+                    "conflict_id": conflict.conflict_id,
+                    "interface_alias": conflict.interface_alias,
+                    "ip_address": conflict.ip_address,
+                    "previous_mac": conflict.previous_mac,
+                    "observed_mac": conflict.observed_mac,
+                }),
+            })?;
+        }
+
+        snapshot.arp_conflicts = self.inner.store.list_arp_conflicts(Some(50))?;
+        if let Ok(mut latest) = self.inner.latest_lan.lock() {
+            *latest = Some(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    /// Executes an active ICMP/ICMPv6 traceroute + optional TCP reachability probe.
+    pub async fn trace_route(
+        &self,
+        target: String,
+        tcp_port: Option<u16>,
+        session_id: Option<String>,
+        flow_id: Option<String>,
+    ) -> Result<RouteTrace, CoreError> {
+        let trimmed = target.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Target IP or hostname cannot be empty".to_string(),
+            ));
+        }
+
+        let _permit = self
+            .inner
+            .active_probe_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| CoreError::Platform(format!("Probe concurrency semaphore closed: {e}")))?;
+
+        let settings = self.inner.store.get_settings()?;
+        let engine = self.current_enrichment_engine(settings.geoip_dir.as_deref());
+        let store = self.inner.store.clone();
+        let os_user = self.inner.os_user.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let (target_ip, target_host) = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                (ip, None)
+            } else {
+                let port = tcp_port.unwrap_or(0);
+                let mut addrs = (trimmed.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|e| {
+                        CoreError::InvalidConfig(format!(
+                            "Could not resolve target hostname '{trimmed}': {e}"
+                        ))
+                    })?;
+                let first = addrs.next().ok_or_else(|| {
+                    CoreError::InvalidConfig(format!(
+                        "No IP addresses resolved for hostname '{trimmed}'"
+                    ))
+                })?;
+                (first.ip(), Some(trimmed.clone()))
+            };
+
+            let cfg = TracerouteConfig {
+                max_hops: settings.traceroute_max_hops,
+                timeout_ms: settings.traceroute_timeout_ms,
+                tcp_probe_port: tcp_port,
+                ..TracerouteConfig::default()
+            };
+            let trace =
+                traceroute_target(target_ip, target_host, session_id, flow_id, &cfg, &engine)?;
+            store.save_route_trace(&trace)?;
+            store.append_audit(&AuditLogEntry {
+                audit_id: Uuid::new_v4().to_string(),
+                timestamp_ns: now_ns(),
+                os_user,
+                action: "trace_route".to_string(),
+                details_json: serde_json::json!({
+                    "trace_id": trace.trace_id,
+                    "target_ip": trace.target_ip,
+                    "target_host": trace.target_host,
+                    "tcp_probe_port": trace.tcp_probe_port,
+                    "tcp_reachable": trace.tcp_reachable,
+                    "reached_target": trace.reached_target,
+                    "hop_count": trace.hops.len(),
+                }),
+            })?;
+            Ok(trace)
+        })
+        .await
+        .map_err(|e| CoreError::Platform(format!("Traceroute worker failed: {e}")))?
+    }
+
+    /// Lists recent persisted route traces ordered newest-first.
+    pub fn list_route_traces(&self, limit: Option<u32>) -> Result<Vec<RouteTrace>, CoreError> {
+        self.inner.store.list_route_traces(limit)
+    }
+
+    /// Fetches a single route trace and its ordered hops by ID.
+    pub fn get_route_trace(&self, trace_id: &str) -> Result<Option<RouteTrace>, CoreError> {
+        self.inner.store.get_route_trace(trace_id)
+    }
+
+    /// Enriches a public IP using RDAP + RIPEstat when explicit opt-in is enabled.
+    pub async fn enrich_ip_online(&self, ip: String) -> Result<GeoRecord, CoreError> {
+        let ip_addr: IpAddr = ip
+            .trim()
+            .parse()
+            .map_err(|_| CoreError::InvalidConfig(format!("Invalid IP address '{ip}'")))?;
+
+        let _permit = self
+            .inner
+            .active_probe_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| CoreError::Platform(format!("Probe concurrency semaphore closed: {e}")))?;
+
+        let settings = self.inner.store.get_settings()?;
+        if !settings.online_enrichment_opt_in {
+            return Err(CoreError::InvalidConfig(
+                "Online RDAP/RIPEstat enrichment is disabled — enable opt-in in Settings first"
+                    .to_string(),
+            ));
+        }
+        if !is_public_routable(ip_addr) {
+            return Err(CoreError::InvalidConfig(format!(
+                "Refusing external online lookup for non-routable IP {ip_addr}"
+            )));
+        }
+
+        let store = self.inner.store.clone();
+        let os_user = self.inner.os_user.clone();
+        tokio::task::spawn_blocking(move || {
+            let (geo, rdns) = enrich_online_rdap_ripestat(ip_addr, None, None)?;
+            store.upsert_geo_record(&geo)?;
+            store.append_audit(&AuditLogEntry {
+                audit_id: Uuid::new_v4().to_string(),
+                timestamp_ns: now_ns(),
+                os_user,
+                action: "online_lookup".to_string(),
+                details_json: serde_json::json!({
+                    "provider": "rdap+ripestat",
+                    "ip": geo.ip,
+                    "rdns": rdns,
+                    "asn": geo.asn,
+                    "country": geo.country,
+                    "source": geo.source,
+                }),
+            })?;
+            Ok(geo)
+        })
+        .await
+        .map_err(|e| CoreError::Platform(format!("Online enrichment task failed: {e}")))?
+    }
+
+    /// Queries external RIPE Atlas traceroute measurements when explicit opt-in is enabled.
+    pub async fn query_ripe_atlas(
+        &self,
+        target_ip: String,
+        local_trace_id: Option<String>,
+    ) -> Result<Vec<RouteTrace>, CoreError> {
+        let ip_addr: IpAddr = target_ip
+            .trim()
+            .parse()
+            .map_err(|_| CoreError::InvalidConfig(format!("Invalid IP address '{target_ip}'")))?;
+
+        let _permit = self
+            .inner
+            .active_probe_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| CoreError::Platform(format!("Probe concurrency semaphore closed: {e}")))?;
+
+        let settings = self.inner.store.get_settings()?;
+        if !settings.online_enrichment_opt_in {
+            return Err(CoreError::InvalidConfig(
+                "Online RIPE Atlas queries are disabled — enable opt-in in Settings first"
+                    .to_string(),
+            ));
+        }
+        if !is_public_routable(ip_addr) {
+            return Err(CoreError::InvalidConfig(format!(
+                "Refusing external RIPE Atlas query for non-routable IP {ip_addr}"
+            )));
+        }
+
+        let store = self.inner.store.clone();
+        let os_user = self.inner.os_user.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut traces = query_ripe_atlas_for_target(
+                ip_addr,
+                None,
+                settings.ripe_atlas_api_key.as_deref(),
+            )?;
+            let local_opt = match local_trace_id.as_deref() {
+                Some(id) => store.get_route_trace(id)?,
+                None => None,
+            };
+
+            for atlas_trace in &mut traces {
+                if let Some(local) = local_opt.as_ref() {
+                    let (diverged, note) = detect_trace_divergence(local, atlas_trace);
+                    atlas_trace.asymmetric_divergence = diverged;
+                    atlas_trace.divergence_note = note;
+                }
+                store.save_route_trace(atlas_trace)?;
+            }
+
+            store.append_audit(&AuditLogEntry {
+                audit_id: Uuid::new_v4().to_string(),
+                timestamp_ns: now_ns(),
+                os_user,
+                action: "online_lookup".to_string(),
+                details_json: serde_json::json!({
+                    "provider": "ripe_atlas",
+                    "target_ip": ip_addr.to_string(),
+                    "local_trace_id": local_trace_id,
+                    "measurements_found": traces.len(),
+                    "any_divergence": traces.iter().any(|t| t.asymmetric_divergence),
+                }),
+            })?;
+            Ok(traces)
+        })
+        .await
+        .map_err(|e| CoreError::Platform(format!("RIPE Atlas query task failed: {e}")))?
+    }
+
+    /// Synthesizes the multi-layer Physical/Network/Service topology graph from observed evidence.
+    pub fn get_topology(&self, session_id: Option<&str>) -> Result<TopologyGraph, CoreError> {
+        let lan_cached = self
+            .inner
+            .latest_lan
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let lan = match lan_cached {
+            Some(snapshot) => Some(snapshot),
+            None => self.discover_lan().ok(),
+        };
+
+        let adapters = self.snapshot_adapters_for_topology();
+        let traces = self.inner.store.list_route_traces(Some(20))?;
+        let flows = self.inner.store.list_flows(
+            session_id,
+            &FlowFilter {
+                limit: Some(150),
+                ..Default::default()
+            },
+        )?;
+        let geo_records = self.inner.store.list_geo_records()?;
+        let geo_by_ip: HashMap<String, GeoRecord> = geo_records
+            .into_iter()
+            .map(|g| (g.ip.clone(), g))
+            .collect();
+        let arp_conflicts = self.inner.store.list_arp_conflicts(Some(50))?;
+        let hostname = std::env::var("COMPUTERNAME").ok();
+
+        let graph = build_topology_graph(&TopologyBuildInput {
+            adapters: &adapters,
+            lan: lan.as_ref(),
+            traces: &traces,
+            flows: &flows,
+            geo_by_ip: &geo_by_ip,
+            arp_conflicts: &arp_conflicts,
+            hostname: hostname.as_deref(),
+        });
+        self.inner
+            .store
+            .replace_topology_snapshot(&graph.devices, &graph.links)?;
+        Ok(graph)
+    }
+
+    fn snapshot_adapters_for_topology(&self) -> Vec<AdapterInfo> {
+        let (cached, if_throughputs) = match self.inner.telemetry.lock() {
+            Ok(cache) => (cache.cached_adapters.clone(), cache.if_throughputs.clone()),
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        if !cached.is_empty() {
+            return cached;
+        }
+        let (ips, macs) = list_local_ips_and_macs().unwrap_or_default();
+        let ip_strings: Vec<String> = ips.into_iter().map(|ip| ip.to_string()).collect();
+        let first_mac = macs.into_iter().next();
+
+        if if_throughputs.is_empty() {
+            return vec![AdapterInfo {
+                id: "local-nic-0".to_string(),
+                name: "Primary Interface".to_string(),
+                description: None,
+                link_type: LinkType::Ethernet,
+                raw_link_type: 1,
+                supported: true,
+                is_loopback: false,
+                is_up: true,
+                mac_address: first_mac,
+                ip_addresses: ip_strings,
+            }];
+        }
+
+        if_throughputs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, iface)| AdapterInfo {
+                id: format!("if-{}", iface.interface_luid),
+                name: iface.alias.clone(),
+                description: iface.description.clone(),
+                link_type: LinkType::Ethernet,
+                raw_link_type: 1,
+                supported: true,
+                is_loopback: iface.alias.to_ascii_lowercase().contains("loopback"),
+                is_up: iface.oper_status.eq_ignore_ascii_case("Up"),
+                mac_address: if idx == 0 { first_mac.clone() } else { None },
+                ip_addresses: if idx == 0 {
+                    ip_strings.clone()
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
+    }
+
+    /// Returns embedded estimated submarine cable paths for map/UI overlays.
+    pub fn get_submarine_cables(&self) -> Vec<SubmarineCable> {
+        submarine_cables().to_vec()
     }
 }
 
@@ -2804,5 +3209,75 @@ mod tests {
         assert!(matches!(reset_err, CoreError::Capture(_)));
 
         state.stop_capture().await.expect("stop capture cleanly");
+    }
+
+    #[tokio::test]
+    async fn stage2_lan_discovery_loopback_trace_and_online_opt_in_guard() {
+        use std::net::TcpListener;
+
+        let tmp = TempDirGuard::new("netpath_tauri_stage2");
+        let state = AppState::new_in_temp_dir(tmp.path()).expect("init AppState");
+
+        let lan = state.discover_lan().expect("unprivileged LAN discovery");
+        assert_eq!(lan.source, "iphelper");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().unwrap().port();
+
+        let trace = state
+            .trace_route("127.0.0.1".to_string(), Some(port), None, None)
+            .await
+            .expect("loopback trace_route succeeds");
+        assert!(trace.reached_target);
+        assert_eq!(trace.tcp_reachable, Some(true));
+        assert_eq!(trace.tcp_probe_port, Some(port));
+
+        let listed = state.list_route_traces(None).expect("list traces");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].trace_id, trace.trace_id);
+        let fetched = state
+            .get_route_trace(&trace.trace_id)
+            .expect("get trace")
+            .expect("trace present");
+        assert_eq!(fetched.hops.len(), trace.hops.len());
+
+        let opt_in_err = state
+            .enrich_ip_online("1.1.1.1".to_string())
+            .await
+            .expect_err("online enrichment must fail when opt-in is false");
+        assert!(matches!(opt_in_err, CoreError::InvalidConfig(_)));
+
+        let atlas_opt_in_err = state
+            .query_ripe_atlas("1.1.1.1".to_string(), None)
+            .await
+            .expect_err("RIPE Atlas query must fail when opt-in is false");
+        assert!(matches!(atlas_opt_in_err, CoreError::InvalidConfig(_)));
+
+        let mut settings = state.get_settings().expect("get settings");
+        settings.online_enrichment_opt_in = true;
+        state.update_settings(settings).expect("enable opt-in");
+
+        let priv_err = state
+            .enrich_ip_online("192.168.1.1".to_string())
+            .await
+            .expect_err("private IP must be rejected even with opt-in enabled");
+        assert!(matches!(priv_err, CoreError::InvalidConfig(_)));
+
+        let priv_atlas_err = state
+            .query_ripe_atlas("10.0.0.1".to_string(), None)
+            .await
+            .expect_err("private IP must be rejected from RIPE Atlas");
+        assert!(matches!(priv_atlas_err, CoreError::InvalidConfig(_)));
+
+        let topology = state.get_topology(None).expect("get topology");
+        assert!(!topology.devices.is_empty());
+        assert!(!topology.links.is_empty());
+        assert!(topology.active_traces.len() == 1);
+
+        let cables = state.get_submarine_cables();
+        assert!(cables.len() >= 10);
+
+        let audits = state.list_audit_logs(None).expect("list audit logs");
+        assert!(audits.iter().any(|a| a.action == "trace_route"));
     }
 }
