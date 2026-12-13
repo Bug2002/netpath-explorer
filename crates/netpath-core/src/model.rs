@@ -748,6 +748,9 @@ pub struct SubmarineCable {
 pub enum DeviceType {
     LocalHost,
     Adapter,
+    Switch,
+    AccessPoint,
+    Firewall,
     Router,
     Gateway,
     LanNeighbor,
@@ -788,8 +791,9 @@ pub enum ProbeProtocol {
     RipeAtlas,
 }
 
-/// Discovered host, adapter, gateway, LAN neighbor, transit router, IXP, or destination node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Discovered host, adapter, switch, AP, gateway, LAN neighbor, transit router, IXP, or destination node.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Device {
     pub device_id: String,
     pub device_type: DeviceType,
@@ -802,6 +806,11 @@ pub struct Device {
     pub asn: Option<u32>,
     pub as_org: Option<String>,
     pub country: Option<String>,
+    pub serial_number: Option<String>,
+    pub firmware: Option<String>,
+    pub site: Option<String>,
+    pub rack: Option<String>,
+    pub uptime_seconds: Option<u64>,
     pub discovery_method: String,
     pub confidence: Confidence,
     pub first_seen_ns: i64,
@@ -810,12 +819,17 @@ pub struct Device {
 }
 
 /// Directed edge connecting two discovered devices in a topology layer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LinkRecord {
     pub link_id: String,
     pub layer: TopologyLayer,
     pub src_device_id: String,
     pub dst_device_id: String,
+    pub src_port: Option<String>,
+    pub dst_port: Option<String>,
+    pub vlan_id: Option<u16>,
+    pub speed_bps: Option<u64>,
     pub medium: Option<String>,
     pub status: LinkStatus,
     pub rtt_ms: Option<f64>,
@@ -823,6 +837,145 @@ pub struct LinkRecord {
     pub cable_name: Option<String>,
     pub confidence: Confidence,
     pub source: String,
+}
+
+/// Link-layer discovery protocol variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum L2DiscoveryProtocol {
+    Lldp,
+    Cdp,
+}
+
+/// Intermediate dissected LLDP/CDP payload returned by the packet decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedL2Discovery {
+    pub protocol: L2DiscoveryProtocol,
+    pub chassis_id: Option<String>,
+    pub system_name: Option<String>,
+    pub system_description: Option<String>,
+    pub port_id: Option<String>,
+    pub port_description: Option<String>,
+    pub management_ip: Option<String>,
+    pub native_vlan: Option<u16>,
+    pub capabilities: Vec<String>,
+}
+
+/// Persisted passive L2 discovery frame event observed on the wire or in an imported PCAP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L2DiscoveryEvent {
+    pub event_id: String,
+    pub session_id: String,
+    pub packet_id: String,
+    pub interface_name: String,
+    pub protocol: L2DiscoveryProtocol,
+    pub src_mac: String,
+    pub chassis_id: Option<String>,
+    pub system_name: Option<String>,
+    pub system_description: Option<String>,
+    pub port_id: Option<String>,
+    pub port_description: Option<String>,
+    pub management_ip: Option<String>,
+    pub native_vlan: Option<u16>,
+    pub capabilities: Vec<String>,
+    pub observed_at_ns: i64,
+    pub confidence: Confidence,
+}
+
+/// Interface/port metadata and counters polled from SNMP `IF-MIB` / `ifXTable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInterface {
+    pub interface_key: String,
+    pub device_id: String,
+    pub if_index: u32,
+    pub name: String,
+    pub description: Option<String>,
+    pub mac_address: Option<String>,
+    pub speed_bps: Option<u64>,
+    pub admin_status: String,
+    pub oper_status: String,
+    pub in_octets: Option<u64>,
+    pub out_octets: Option<u64>,
+    pub in_errors: Option<u64>,
+    pub out_errors: Option<u64>,
+    pub vlan_id: Option<u16>,
+    pub duplex: Option<String>,
+    pub source: String,
+    pub confidence: Confidence,
+    pub observed_at_ns: i64,
+}
+
+/// Operator-configured SNMPv2c device target for explicit opt-in polling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnmpTargetConfig {
+    pub target_id: String,
+    pub host: String,
+    pub port: u16,
+    pub community: String,
+    pub label: Option<String>,
+    pub enabled: bool,
+    pub timeout_ms: u32,
+    pub last_polled_ns: Option<i64>,
+    pub last_status: Option<String>,
+}
+
+/// Result returned by a single SNMPv2c device poll cycle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnmpPollResult {
+    pub target_id: String,
+    pub device: Device,
+    pub interfaces: Vec<DeviceInterface>,
+    pub lldp_neighbors: Vec<L2DiscoveryEvent>,
+    pub polled_at_ns: i64,
+}
+
+/// Imported CMDB / asset manifest record for physical infrastructure correlation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryAsset {
+    pub asset_id: String,
+    pub hostname: Option<String>,
+    pub ip_address: Option<String>,
+    pub mac_address: Option<String>,
+    pub device_type: Option<DeviceType>,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+    pub serial_number: Option<String>,
+    pub site: Option<String>,
+    pub rack: Option<String>,
+    pub owner: Option<String>,
+    pub notes: Option<String>,
+    pub imported_at_ns: i64,
+}
+
+/// Normalizes colon, dash, or Cisco dot-hex MAC strings into lowercase `"aa:bb:cc:dd:ee:ff"`.
+pub fn normalize_mac_address(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() != 12 {
+        return None;
+    }
+    let stripped_only_delims = trimmed
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '-' || c == '.');
+    if !stripped_only_delims {
+        return None;
+    }
+    Some(format!(
+        "{}:{}:{}:{}:{}:{}",
+        &hex[0..2],
+        &hex[2..4],
+        &hex[4..6],
+        &hex[6..8],
+        &hex[8..10],
+        &hex[10..12]
+    ))
 }
 
 /// Geographic, ASN, and CDN/IXP enrichment for an IP address (never fabricated when absent).
@@ -1452,8 +1605,95 @@ mod tests {
             first_seen_ns: 100,
             last_seen_ns: 200,
             missing_notes: vec!["Hardware model unavailable".to_string()],
+            ..Default::default()
         };
         let back: Device = serde_json::from_str(&serde_json::to_string(&dev).unwrap()).unwrap();
         assert_eq!(back, dev);
+    }
+
+    #[test]
+    fn stage3_models_round_trip_backwards_compat_and_mac_normalization() {
+        let old_dev_json = r#"{"device_id":"d1","device_type":"gateway","name":null,"vendor":null,"model":null,"mac_addresses":[],"ips":["192.168.1.1"],"rdns_hostname":null,"asn":null,"as_org":null,"country":null,"discovery_method":"iphelper","confidence":"verified","first_seen_ns":1,"last_seen_ns":2,"missing_notes":[]}"#;
+        let dev: Device = serde_json::from_str(old_dev_json).unwrap();
+        assert_eq!(dev.serial_number, None);
+        assert_eq!(dev.firmware, None);
+        assert_eq!(dev.site, None);
+        assert_eq!(dev.rack, None);
+        assert_eq!(dev.uptime_seconds, None);
+
+        assert_eq!(
+            normalize_mac_address("AABB.CCDD.EEFF").as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+        assert_eq!(
+            normalize_mac_address("00-15-5D-01-02-03").as_deref(),
+            Some("00:15:5d:01:02:03")
+        );
+        assert_eq!(normalize_mac_address("not-a-mac"), None);
+
+        let l2 = L2DiscoveryEvent {
+            event_id: "l2-1".to_string(),
+            session_id: "sess-1".to_string(),
+            packet_id: "pkt-1".to_string(),
+            interface_name: "Ethernet".to_string(),
+            protocol: L2DiscoveryProtocol::Lldp,
+            src_mac: "00:11:22:33:44:55".to_string(),
+            chassis_id: Some("00:11:22:33:44:00".to_string()),
+            system_name: Some("core-sw-01".to_string()),
+            system_description: Some("Switch OS".to_string()),
+            port_id: Some("Gi1/0/24".to_string()),
+            port_description: Some("Uplink".to_string()),
+            management_ip: Some("10.0.0.2".to_string()),
+            native_vlan: Some(10),
+            capabilities: vec!["Bridge".to_string(), "Router".to_string()],
+            observed_at_ns: 1000,
+            confidence: Confidence::Verified,
+        };
+        let l2_back: L2DiscoveryEvent =
+            serde_json::from_str(&serde_json::to_string(&l2).unwrap()).unwrap();
+        assert_eq!(l2_back, l2);
+
+        let iface = DeviceInterface {
+            interface_key: "sw1:101".to_string(),
+            device_id: "ip:10.0.0.2".to_string(),
+            if_index: 101,
+            name: "Gi1/0/1".to_string(),
+            description: Some("Workstation Port".to_string()),
+            mac_address: Some("00:11:22:33:44:55".to_string()),
+            speed_bps: Some(1_000_000_000),
+            admin_status: "up".to_string(),
+            oper_status: "up".to_string(),
+            in_octets: Some(1024),
+            out_octets: Some(2048),
+            in_errors: Some(0),
+            out_errors: Some(0),
+            vlan_id: Some(10),
+            duplex: Some("full".to_string()),
+            source: "snmpv2c".to_string(),
+            confidence: Confidence::Verified,
+            observed_at_ns: 2000,
+        };
+        let iface_back: DeviceInterface =
+            serde_json::from_str(&serde_json::to_string(&iface).unwrap()).unwrap();
+        assert_eq!(iface_back, iface);
+
+        let asset = InventoryAsset {
+            asset_id: "asset-1".to_string(),
+            hostname: Some("core-sw-01".to_string()),
+            ip_address: Some("10.0.0.2".to_string()),
+            mac_address: Some("00:11:22:33:44:55".to_string()),
+            device_type: Some(DeviceType::Switch),
+            vendor: Some("Cisco".to_string()),
+            model: Some("C9300".to_string()),
+            serial_number: Some("SN12345".to_string()),
+            site: Some("HQ".to_string()),
+            rack: Some("R1".to_string()),
+            owner: Some("NetOps".to_string()),
+            notes: None,
+            imported_at_ns: 3000,
+        };
+        let asset_back: InventoryAsset =
+            serde_json::from_str(&serde_json::to_string(&asset).unwrap()).unwrap();
+        assert_eq!(asset_back, asset);
     }
 }

@@ -2646,6 +2646,7 @@ fn row_to_device(row: &Row<'_>) -> rusqlite::Result<Device> {
         first_seen_ns: row.get(13)?,
         last_seen_ns: row.get(14)?,
         missing_notes: serde_json::from_str(&notes_json).map_err(from_sql_other)?,
+        ..Default::default()
     })
 }
 
@@ -2666,6 +2667,7 @@ fn row_to_link(row: &Row<'_>) -> rusqlite::Result<LinkRecord> {
         cable_name: row.get(8)?,
         confidence: parse_confidence(&conf_s)?,
         source: row.get(10)?,
+        ..Default::default()
     })
 }
 
@@ -2673,6 +2675,9 @@ fn device_type_to_str(dt: DeviceType) -> &'static str {
     match dt {
         DeviceType::LocalHost => "local_host",
         DeviceType::Adapter => "adapter",
+        DeviceType::Switch => "switch",
+        DeviceType::AccessPoint => "access_point",
+        DeviceType::Firewall => "firewall",
         DeviceType::Router => "router",
         DeviceType::Gateway => "gateway",
         DeviceType::LanNeighbor => "lan_neighbor",
@@ -2688,6 +2693,9 @@ fn parse_device_type(s: &str) -> rusqlite::Result<DeviceType> {
     match s {
         "local_host" => Ok(DeviceType::LocalHost),
         "adapter" => Ok(DeviceType::Adapter),
+        "switch" => Ok(DeviceType::Switch),
+        "access_point" => Ok(DeviceType::AccessPoint),
+        "firewall" => Ok(DeviceType::Firewall),
         "router" => Ok(DeviceType::Router),
         "gateway" => Ok(DeviceType::Gateway),
         "lan_neighbor" => Ok(DeviceType::LanNeighbor),
@@ -3610,6 +3618,7 @@ mod tests {
             first_seen_ns: 1000,
             last_seen_ns: 2000,
             missing_notes: vec![],
+            ..Default::default()
         };
         let link = LinkRecord {
             link_id: "l1".to_string(),
@@ -3623,6 +3632,7 @@ mod tests {
             cable_name: Some("INDIGO-West (Estimated Cable Path)".to_string()),
             confidence: Confidence::Estimated,
             source: "windows_icmp".to_string(),
+            ..Default::default()
         };
         store
             .replace_topology_snapshot(std::slice::from_ref(&dev), std::slice::from_ref(&link))

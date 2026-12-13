@@ -69,6 +69,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
         first_seen_ns: now,
         last_seen_ns: now,
         missing_notes: Vec::new(),
+        ..Default::default()
     });
 
     let mut adapter_by_alias: HashMap<String, String> = HashMap::new();
@@ -97,6 +98,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
                 first_seen_ns: now,
                 last_seen_ns: now,
                 missing_notes: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -120,6 +122,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
                 cable_name: None,
                 confidence: Confidence::Exact,
                 source: "iphelper_adapter".to_string(),
+                ..Default::default()
             },
         );
     }
@@ -187,6 +190,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
                     cable_name: None,
                     confidence: Confidence::Verified,
                     source: lan.source.clone(),
+                    ..Default::default()
                 },
             );
         }
@@ -223,6 +227,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
                     cable_name: None,
                     confidence: Confidence::Exact,
                     source: "iphelper_route".to_string(),
+                    ..Default::default()
                 },
             );
         }
@@ -253,6 +258,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
                         "No ICMP Time Exceeded reply received at TTL {}",
                         hop.ttl
                     )],
+                    ..Default::default()
                 });
                 uid
             } else {
@@ -312,6 +318,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
                         cable_name: hop.estimated_cable.clone(),
                         confidence: hop.confidence,
                         source: trace.source.clone(),
+                        ..Default::default()
                     },
                 );
             }
@@ -390,6 +397,7 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
                     .attribution_source
                     .clone()
                     .unwrap_or_else(|| "flow_correlator".to_string()),
+                ..Default::default()
             },
         );
     }
@@ -454,6 +462,7 @@ fn empty_ip_device(device_id: &str, ip: &str, ts_ns: i64, method: &str) -> Devic
         first_seen_ns: ts_ns,
         last_seen_ns: ts_ns,
         missing_notes: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -502,16 +511,19 @@ fn infer_hop_role(ip_str: &str, is_target: bool, geo: Option<&GeoRecord>) -> Dev
 
 fn role_priority(role: DeviceType) -> u8 {
     match role {
-        DeviceType::LocalHost => 10,
-        DeviceType::Adapter => 9,
-        DeviceType::Gateway => 8,
-        DeviceType::InternetExchange => 7,
-        DeviceType::CdnEdge => 6,
-        DeviceType::Router => 5,
-        DeviceType::LanNeighbor => 4,
-        DeviceType::CloudServer => 3,
-        DeviceType::TransitHop => 2,
-        DeviceType::Unknown => 1,
+        DeviceType::LocalHost => 12,
+        DeviceType::Adapter => 11,
+        DeviceType::Switch => 10,
+        DeviceType::AccessPoint => 9,
+        DeviceType::Firewall => 8,
+        DeviceType::Gateway => 7,
+        DeviceType::InternetExchange => 6,
+        DeviceType::CdnEdge => 5,
+        DeviceType::Router => 4,
+        DeviceType::LanNeighbor => 3,
+        DeviceType::CloudServer => 2,
+        DeviceType::TransitHop => 1,
+        DeviceType::Unknown => 0,
     }
 }
 

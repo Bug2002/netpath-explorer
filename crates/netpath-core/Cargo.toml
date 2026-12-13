@@ -18,6 +18,7 @@ pcap-file.workspace = true
 tokio.workspace = true
 ipnet.workspace = true
 maxminddb.workspace = true
+csv.workspace = true
 ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
