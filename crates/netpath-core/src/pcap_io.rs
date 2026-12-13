@@ -346,9 +346,10 @@ pub fn import_pcap_file(
     privacy_mode: PrivacyMode,
     os_user: &str,
 ) -> Result<CaptureSession, CoreError> {
-    let (sha256, file_len) = compute_file_sha256_and_len(path)?;
-    let format = detect_capture_format(path)?;
-    let source_path_str = path.to_string_lossy().into_owned();
+    let normalized_path = strip_windows_verbatim_prefix(path.to_path_buf());
+    let (sha256, file_len) = compute_file_sha256_and_len(&normalized_path)?;
+    let format = detect_capture_format(&normalized_path)?;
+    let source_path_str = normalized_path.to_string_lossy().into_owned();
     let session_id = Uuid::new_v4().to_string();
     let fallback_started_ns = now_ns();
 
@@ -367,12 +368,20 @@ pub fn import_pcap_file(
         tx.upsert_session(&initial_session)?;
 
         let (adapters, min_ts, max_ts, packet_count) = match format {
-            CaptureFormat::PcapNg => {
-                import_pcapng_inner(path, &source_path_str, &session_id, tx, privacy_mode)?
-            }
-            CaptureFormat::Pcap => {
-                import_pcap_inner(path, &source_path_str, &session_id, tx, privacy_mode)?
-            }
+            CaptureFormat::PcapNg => import_pcapng_inner(
+                &normalized_path,
+                &source_path_str,
+                &session_id,
+                tx,
+                privacy_mode,
+            )?,
+            CaptureFormat::Pcap => import_pcap_inner(
+                &normalized_path,
+                &source_path_str,
+                &session_id,
+                tx,
+                privacy_mode,
+            )?,
         };
 
         let started_at_ns = min_ts.unwrap_or(fallback_started_ns);
@@ -926,14 +935,23 @@ fn normalize_ring_dir(path: &Path) -> Result<PathBuf, CoreError> {
     Ok(strip_windows_verbatim_prefix(canonical))
 }
 
-fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+/// Strips the Windows `\\?\` (or `\\?\UNC\`) verbatim prefix when safe for external tools,
+/// preserving `\\?\` for paths `>= 260` characters or `Volume{...}` GUID paths.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
         if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
+            let candidate = format!(r"\\{unc}");
+            if candidate.len() < 260 {
+                return PathBuf::from(candidate);
+            }
+            return path;
         }
         if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            if stripped.len() >= 260 || stripped.starts_with("Volume{") {
+                return path;
+            }
             return PathBuf::from(stripped);
         }
     }
@@ -1156,5 +1174,67 @@ mod tests {
 
         drop(writer);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_windows_verbatim_prefix_preserves_long_and_volume_paths() {
+        let short = PathBuf::from(r"\\?\C:\Users\Lab\captures\test.pcapng");
+        assert_eq!(
+            strip_windows_verbatim_prefix(short),
+            PathBuf::from(r"C:\Users\Lab\captures\test.pcapng")
+        );
+
+        let volume = PathBuf::from(r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\test.pcapng");
+        assert_eq!(
+            strip_windows_verbatim_prefix(volume.clone()),
+            volume,
+            "Volume GUID verbatim paths must be preserved"
+        );
+
+        let long_inner = format!(r"C:\{}", "a".repeat(265));
+        let long_verbatim = PathBuf::from(format!(r"\\?\{long_inner}"));
+        assert_eq!(
+            strip_windows_verbatim_prefix(long_verbatim.clone()),
+            long_verbatim,
+            "Paths >= 260 chars must preserve \\\\?\\ prefix"
+        );
+
+        let unc = PathBuf::from(r"\\?\UNC\server\share\test.pcapng");
+        assert_eq!(
+            strip_windows_verbatim_prefix(unc),
+            PathBuf::from(r"\\server\share\test.pcapng")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_pcap_file_strips_verbatim_prefix_in_session_and_packet_paths() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("fixtures")
+            .join("pcap")
+            .join("sample_web_tls_retransmit.pcapng");
+        let verbatim = fs::canonicalize(&fixture).unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session =
+            import_pcap_file(&verbatim, &store, PrivacyMode::MetadataFirst, "Lab").unwrap();
+        let recorded = session.source_file_path.as_deref().unwrap();
+        assert!(
+            !recorded.starts_with(r"\\?\"),
+            "source_file_path should not retain \\\\?\\ prefix: {recorded}"
+        );
+        let packets = store
+            .list_packets(Some(&session.session_id), &Default::default())
+            .unwrap();
+        assert!(!packets.is_empty());
+        assert!(
+            !packets[0].pcap_file.starts_with(r"\\?\"),
+            "packet.pcap_file should not retain \\\\?\\ prefix: {}",
+            packets[0].pcap_file
+        );
     }
 }

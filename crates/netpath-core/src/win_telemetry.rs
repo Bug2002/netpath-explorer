@@ -58,7 +58,7 @@ pub fn list_local_ips_and_macs() -> Result<(Vec<IpAddr>, Vec<String>), CoreError
 mod win_impl {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
-    use std::mem::size_of;
+    use std::mem::{align_of, offset_of, size_of};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::Path;
 
@@ -66,22 +66,23 @@ mod win_impl {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA,
-        ERROR_NO_MORE_FILES, HANDLE, NO_ERROR, WIN32_ERROR,
+        ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, HANDLE, NO_ERROR, WIN32_ERROR,
     };
     use windows::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetAdaptersAddresses, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2,
         GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-        IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IF_TABLE2, MIB_TCP6ROW_OWNER_PID,
-        MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        MIB_TCP_STATE_LISTEN, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
-        MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+        IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_IF_ROW2, MIB_IF_TABLE2,
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     };
     use windows::Win32::NetworkManagement::Ndis::{
         IfOperStatusDormant, IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent,
         IfOperStatusTesting, IfOperStatusUp, IF_OPER_STATUS,
     };
     use windows::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+        ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -151,10 +152,15 @@ mod win_impl {
         }
         let guard = MibIfTable2Guard(table_ptr);
 
-        // SAFETY: `GetIfTable2` succeeded with non-null `guard.0`; `Table` contains `NumEntries` contiguous `MIB_IF_ROW2` elements.
-        let rows: &[MIB_IF_ROW2] = unsafe {
-            let num = (*guard.0).NumEntries as usize;
-            std::slice::from_raw_parts((*guard.0).Table.as_ptr(), num)
+        // SAFETY: `GetIfTable2` returns a valid `MIB_IF_TABLE2` header; `addr_of!` avoids
+        // creating an intermediate `&MIB_IF_TABLE2` or `&[MIB_IF_ROW2; 1]` when `NumEntries == 0`.
+        let num = unsafe { std::ptr::addr_of!((*guard.0).NumEntries).read() } as usize;
+        let rows: &[MIB_IF_ROW2] = if num == 0 {
+            &[]
+        } else {
+            let first_row = unsafe { std::ptr::addr_of!((*guard.0).Table).cast::<MIB_IF_ROW2>() };
+            // SAFETY: `NumEntries > 0` and `Table` holds `num` contiguous `MIB_IF_ROW2` entries.
+            unsafe { std::slice::from_raw_parts(first_row, num) }
         };
 
         let mut out = Vec::with_capacity(rows.len());
@@ -256,14 +262,12 @@ mod win_impl {
         let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
 
         while !cur.is_null() {
-            if (cur as usize) < buf_start
-                || (cur as usize) + size_of::<IP_ADAPTER_ADDRESSES_LH>() > buf_end
-            {
+            if !in_buf_range(cur as usize, size_of::<IP_ADAPTER_ADDRESSES_LH>(), buf_start, buf_end) {
                 break;
             }
 
-            // SAFETY: `cur` points within `buf` to a valid `IP_ADAPTER_ADDRESSES_LH` populated by `GetAdaptersAddresses`.
-            let adapter = unsafe { &*cur };
+            // SAFETY: `cur` is bounds-checked inside `buf`; `read_unaligned` avoids alignment assumptions.
+            let adapter = unsafe { std::ptr::read_unaligned(cur) };
 
             if adapter.PhysicalAddressLength == 6 {
                 let mac = format!(
@@ -282,26 +286,49 @@ mod win_impl {
 
             let mut ua_ptr = adapter.FirstUnicastAddress.cast_const();
             while !ua_ptr.is_null() {
-                // SAFETY: `ua_ptr` is within the `GetAdaptersAddresses` buffer until null.
-                let ua = unsafe { &*ua_ptr };
+                if !in_buf_range(
+                    ua_ptr as usize,
+                    size_of::<IP_ADAPTER_UNICAST_ADDRESS_LH>(),
+                    buf_start,
+                    buf_end,
+                ) {
+                    break;
+                }
+                // SAFETY: `ua_ptr` is bounds-checked inside `buf`.
+                let ua = unsafe { std::ptr::read_unaligned(ua_ptr) };
                 let sa_ptr = ua.Address.lpSockaddr;
                 let sa_len = ua.Address.iSockaddrLength;
 
-                if !sa_ptr.is_null() && sa_len >= size_of::<u16>() as i32 {
-                    // SAFETY: `sa_ptr` points to a valid sockaddr header with at least `sa_family` readable.
-                    let family = unsafe { (*sa_ptr).sa_family };
-                    if family == AF_INET && sa_len >= size_of::<SOCKADDR_IN>() as i32 {
-                        // SAFETY: `sa_family == AF_INET` and `sa_len` covers `SOCKADDR_IN`.
-                        let sa_in = unsafe { &*(sa_ptr.cast::<SOCKADDR_IN>()) };
+                if !sa_ptr.is_null()
+                    && sa_len >= size_of::<ADDRESS_FAMILY>() as i32
+                    && in_buf_range(sa_ptr as usize, sa_len as usize, buf_start, buf_end)
+                {
+                    // SAFETY: `sa_ptr..sa_ptr+sa_len` lies inside `buf` and covers `sa_family`.
+                    let family = unsafe { std::ptr::addr_of!((*sa_ptr).sa_family).read_unaligned() };
+                    if family == AF_INET
+                        && sa_len >= size_of::<SOCKADDR_IN>() as i32
+                        && in_buf_range(sa_ptr as usize, size_of::<SOCKADDR_IN>(), buf_start, buf_end)
+                    {
+                        // SAFETY: `sa_family == AF_INET` and `SOCKADDR_IN` fits inside `buf`.
+                        let sa_in = unsafe { std::ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN>()) };
                         let ip = IpAddr::V4(Ipv4Addr::from(
                             unsafe { sa_in.sin_addr.S_un.S_addr }.to_ne_bytes(),
                         ));
                         if seen_ips.insert(ip) {
                             ips.push(ip);
                         }
-                    } else if family == AF_INET6 && sa_len >= size_of::<SOCKADDR_IN6>() as i32 {
-                        // SAFETY: `sa_family == AF_INET6` and `sa_len` covers `SOCKADDR_IN6`.
-                        let sa_in6 = unsafe { &*(sa_ptr.cast::<SOCKADDR_IN6>()) };
+                    } else if family == AF_INET6
+                        && sa_len >= size_of::<SOCKADDR_IN6>() as i32
+                        && in_buf_range(
+                            sa_ptr as usize,
+                            size_of::<SOCKADDR_IN6>(),
+                            buf_start,
+                            buf_end,
+                        )
+                    {
+                        // SAFETY: `sa_family == AF_INET6` and `SOCKADDR_IN6` fits inside `buf`.
+                        let sa_in6 =
+                            unsafe { std::ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN6>()) };
                         let ip = IpAddr::V6(Ipv6Addr::from(unsafe { sa_in6.sin6_addr.u.Byte }));
                         if seen_ips.insert(ip) {
                             ips.push(ip);
@@ -408,7 +435,7 @@ mod win_impl {
         );
 
         let mut cap = 1024usize;
-        for _ in 0..3 {
+        for _ in 0..6 {
             let mut buf = vec![0u16; cap];
             let mut len = buf.len() as u32;
             // SAFETY: `buf` has `len` writable UTF-16 elements and `handle.0` is an open process handle.
@@ -438,7 +465,7 @@ mod win_impl {
         observed_at_ns: i64,
         out: &mut Vec<SocketSnapshot>,
     ) -> Result<(), CoreError> {
-        let buf = query_ip_helper_table(|ptr, size| unsafe {
+        let buf = query_ip_helper_table(false, |ptr, size| unsafe {
             GetExtendedTcpTable(
                 ptr,
                 size,
@@ -452,11 +479,8 @@ mod win_impl {
             return Ok(());
         }
 
-        // SAFETY: `buf` is 8-byte aligned and starts with `MIB_TCPTABLE_OWNER_PID`.
-        let table = unsafe { &*buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>() };
-        // SAFETY: `read_mib_table_rows` validates the full row array bounds within `buf`.
         let rows: &[MIB_TCPROW_OWNER_PID] =
-            unsafe { read_mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr())? };
+            read_mib_table_rows(&buf, offset_of!(MIB_TCPTABLE_OWNER_PID, table))?;
 
         for row in rows {
             let is_listen = row.dwState == MIB_TCP_STATE_LISTEN.0 as u32;
@@ -480,7 +504,7 @@ mod win_impl {
         observed_at_ns: i64,
         out: &mut Vec<SocketSnapshot>,
     ) -> Result<(), CoreError> {
-        let buf = query_ip_helper_table(|ptr, size| unsafe {
+        let buf = query_ip_helper_table(true, |ptr, size| unsafe {
             GetExtendedTcpTable(
                 ptr,
                 size,
@@ -494,11 +518,8 @@ mod win_impl {
             return Ok(());
         }
 
-        // SAFETY: `buf` is 8-byte aligned and starts with `MIB_TCP6TABLE_OWNER_PID`.
-        let table = unsafe { &*buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>() };
-        // SAFETY: `read_mib_table_rows` validates the full row array bounds within `buf`.
         let rows: &[MIB_TCP6ROW_OWNER_PID] =
-            unsafe { read_mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr())? };
+            read_mib_table_rows(&buf, offset_of!(MIB_TCP6TABLE_OWNER_PID, table))?;
 
         for row in rows {
             let is_listen = row.dwState == MIB_TCP_STATE_LISTEN.0 as u32;
@@ -522,7 +543,7 @@ mod win_impl {
         observed_at_ns: i64,
         out: &mut Vec<SocketSnapshot>,
     ) -> Result<(), CoreError> {
-        let buf = query_ip_helper_table(|ptr, size| unsafe {
+        let buf = query_ip_helper_table(false, |ptr, size| unsafe {
             GetExtendedUdpTable(
                 ptr,
                 size,
@@ -536,11 +557,8 @@ mod win_impl {
             return Ok(());
         }
 
-        // SAFETY: `buf` is 8-byte aligned and starts with `MIB_UDPTABLE_OWNER_PID`.
-        let table = unsafe { &*buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>() };
-        // SAFETY: `read_mib_table_rows` validates the full row array bounds within `buf`.
         let rows: &[MIB_UDPROW_OWNER_PID] =
-            unsafe { read_mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr())? };
+            read_mib_table_rows(&buf, offset_of!(MIB_UDPTABLE_OWNER_PID, table))?;
 
         for row in rows {
             out.push(make_socket_snapshot(
@@ -563,7 +581,7 @@ mod win_impl {
         observed_at_ns: i64,
         out: &mut Vec<SocketSnapshot>,
     ) -> Result<(), CoreError> {
-        let buf = query_ip_helper_table(|ptr, size| unsafe {
+        let buf = query_ip_helper_table(true, |ptr, size| unsafe {
             GetExtendedUdpTable(
                 ptr,
                 size,
@@ -577,11 +595,8 @@ mod win_impl {
             return Ok(());
         }
 
-        // SAFETY: `buf` is 8-byte aligned and starts with `MIB_UDP6TABLE_OWNER_PID`.
-        let table = unsafe { &*buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>() };
-        // SAFETY: `read_mib_table_rows` validates the full row array bounds within `buf`.
         let rows: &[MIB_UDP6ROW_OWNER_PID] =
-            unsafe { read_mib_table_rows(&buf, table.dwNumEntries, table.table.as_ptr())? };
+            read_mib_table_rows(&buf, offset_of!(MIB_UDP6TABLE_OWNER_PID, table))?;
 
         for row in rows {
             out.push(make_socket_snapshot(
@@ -636,12 +651,18 @@ mod win_impl {
         }
     }
 
-    fn query_ip_helper_table<F>(mut fetch: F) -> Result<Vec<u64>, CoreError>
+    fn query_ip_helper_table<F>(
+        ignore_not_supported: bool,
+        mut fetch: F,
+    ) -> Result<Vec<u64>, CoreError>
     where
         F: FnMut(Option<*mut c_void>, *mut u32) -> u32,
     {
         let mut size: u32 = 0;
         let first_rc = fetch(None, &mut size);
+        if ignore_not_supported && first_rc == ERROR_NOT_SUPPORTED.0 {
+            return Ok(Vec::new());
+        }
         if first_rc != NO_ERROR.0 && first_rc != ERROR_INSUFFICIENT_BUFFER.0 {
             return Err(CoreError::Platform(format!(
                 "IP Helper table size query failed with Win32 error {first_rc}"
@@ -659,6 +680,9 @@ mod win_impl {
             if rc == NO_ERROR.0 {
                 return Ok(buf);
             }
+            if ignore_not_supported && rc == ERROR_NOT_SUPPORTED.0 {
+                return Ok(Vec::new());
+            }
             if rc == ERROR_INSUFFICIENT_BUFFER.0 {
                 size = actual_size.max(size.saturating_mul(2));
                 continue;
@@ -673,20 +697,29 @@ mod win_impl {
         ))
     }
 
-    unsafe fn read_mib_table_rows<R>(
+    pub(super) fn read_mib_table_rows<R>(
         buf: &[u64],
-        num_entries: u32,
-        first_row: *const R,
+        row_offset: usize,
     ) -> Result<&[R], CoreError> {
-        let count = num_entries as usize;
+        let buf_bytes = std::mem::size_of_val(buf);
+        if buf_bytes < size_of::<u32>() {
+            return Err(CoreError::Platform(format!(
+                "MIB table buffer smaller than 4-byte count header: {buf_bytes} bytes"
+            )));
+        }
+
+        // SAFETY: `buf` is 8-byte aligned and contains at least `size_of::<u32>()` bytes.
+        let count = unsafe { std::ptr::read(buf.as_ptr().cast::<u32>()) } as usize;
         if count == 0 {
             return Ok(&[]);
         }
-        let base = buf.as_ptr() as usize;
-        let buf_bytes = std::mem::size_of_val(buf);
-        let row_offset = (first_row as usize).checked_sub(base).ok_or_else(|| {
-            CoreError::Platform("Invalid MIB table row offset".to_string())
-        })?;
+
+        if row_offset < size_of::<u32>() || !row_offset.is_multiple_of(align_of::<R>()) {
+            return Err(CoreError::Platform(format!(
+                "Invalid MIB table row offset {row_offset} for alignment {}",
+                align_of::<R>()
+            )));
+        }
         let needed = count
             .checked_mul(size_of::<R>())
             .and_then(|n| row_offset.checked_add(n))
@@ -696,8 +729,13 @@ mod win_impl {
                 "MIB table buffer truncated: need {needed} bytes, got {buf_bytes}"
             )));
         }
-        // SAFETY: `first_row` lies inside `buf` and `needed <= buf_bytes` guarantees `count` aligned `R` items.
+        // SAFETY: `row_offset` is aligned for `R` and `needed <= buf_bytes` guarantees `count` initialized `R` entries within `buf`.
+        let first_row = unsafe { buf.as_ptr().cast::<u8>().add(row_offset).cast::<R>() };
         Ok(unsafe { std::slice::from_raw_parts(first_row, count) })
+    }
+
+    fn in_buf_range(addr: usize, len: usize, buf_start: usize, buf_end: usize) -> bool {
+        addr >= buf_start && addr.checked_add(len).is_some_and(|end| end <= buf_end)
     }
 
     fn ipv4_from_be_dword(addr: u32) -> String {
@@ -828,5 +866,79 @@ mod tests {
                 .all(|m| m.len() == 17 && m.chars().filter(|&c| c == ':').count() == 5),
             "MAC addresses must be colon-separated hex: {macs:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_mib_table_rows_handles_empty_short_and_truncated_buffers_safely() {
+        use std::mem::{offset_of, size_of};
+        use windows::Win32::NetworkManagement::IpHelper::{
+            MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+            MIB_TCPTABLE_OWNER_PID,
+        };
+
+        // 8-byte buffer with num_entries == 0 is smaller than MIB_TCPTABLE_OWNER_PID (28B)
+        // and MIB_TCP6TABLE_OWNER_PID (60B), yet must safely yield an empty slice.
+        let empty_table = [0u64; 1];
+        let v4_rows = win_impl::read_mib_table_rows::<MIB_TCPROW_OWNER_PID>(
+            &empty_table,
+            offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+        )
+        .expect("0-entry 8-byte buffer must succeed for TCP v4");
+        assert!(v4_rows.is_empty());
+
+        let v6_rows = win_impl::read_mib_table_rows::<MIB_TCP6ROW_OWNER_PID>(
+            &empty_table,
+            offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+        )
+        .expect("0-entry 8-byte buffer must succeed for TCP v6");
+        assert!(v6_rows.is_empty());
+
+        // Buffer smaller than 4-byte count header must error cleanly.
+        assert!(matches!(
+            win_impl::read_mib_table_rows::<MIB_TCPROW_OWNER_PID>(
+                &[],
+                offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+            ),
+            Err(CoreError::Platform(_))
+        ));
+
+        // Truncated count (claims 5 rows in an 8-byte buffer) must error cleanly.
+        let truncated = [5u64; 1];
+        assert!(matches!(
+            win_impl::read_mib_table_rows::<MIB_TCPROW_OWNER_PID>(
+                &truncated,
+                offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+            ),
+            Err(CoreError::Platform(_))
+        ));
+
+        // Valid 1-row buffer returns exact decoded row.
+        let row_offset = offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let words = (row_offset + size_of::<MIB_TCPROW_OWNER_PID>()).div_ceil(size_of::<u64>());
+        let mut valid_buf = vec![0u64; words];
+        let sample = MIB_TCPROW_OWNER_PID {
+            dwState: 2,
+            dwLocalAddr: u32::from_ne_bytes([127, 0, 0, 1]),
+            dwLocalPort: u32::from_ne_bytes([0x1f, 0x90, 0, 0]),
+            dwRemoteAddr: 0,
+            dwRemotePort: 0,
+            dwOwningPid: 4242,
+        };
+        unsafe {
+            std::ptr::write(valid_buf.as_mut_ptr().cast::<u32>(), 1);
+            std::ptr::write(
+                valid_buf
+                    .as_mut_ptr()
+                    .cast::<u8>()
+                    .add(row_offset)
+                    .cast::<MIB_TCPROW_OWNER_PID>(),
+                sample,
+            );
+        }
+        let parsed = win_impl::read_mib_table_rows::<MIB_TCPROW_OWNER_PID>(&valid_buf, row_offset)
+            .expect("1-row buffer must parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].dwOwningPid, 4242);
     }
 }

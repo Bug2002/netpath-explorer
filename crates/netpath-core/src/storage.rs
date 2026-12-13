@@ -471,9 +471,12 @@ impl SqliteStore {
 
     /// Collects complete forensic evidence for a flow (process lineage, DNS, TLS, HTTP, packet count).
     pub fn get_flow_evidence(&self, flow_id: &str) -> Result<Option<FlowEvidence>, CoreError> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(db_err)?;
 
-        let flow = conn
+        let flow = tx
             .query_row(
                 "SELECT flow_id, session_id, interface_name, protocol,
                         src_ip, dst_ip, src_port, dst_port,
@@ -490,11 +493,12 @@ impl SqliteStore {
             .map_err(db_err)?;
 
         let Some(flow) = flow else {
+            tx.commit().map_err(db_err)?;
             return Ok(None);
         };
 
         let process = if let Some(pid) = flow.process_id {
-            conn.query_row(
+            tx.query_row(
                 "SELECT record_id, session_id, pid, parent_pid, exe_path, name, username,
                         first_seen_ns, last_seen_ns, source, confidence
                  FROM processes
@@ -509,7 +513,7 @@ impl SqliteStore {
         };
 
         let parent_process = if let Some(ppid) = process.as_ref().and_then(|p| p.parent_pid) {
-            conn.query_row(
+            tx.query_row(
                 "SELECT record_id, session_id, pid, parent_pid, exe_path, name, username,
                         first_seen_ns, last_seen_ns, source, confidence
                  FROM processes
@@ -523,50 +527,56 @@ impl SqliteStore {
             None
         };
 
-        let mut dns_stmt = conn
-            .prepare(
-                "SELECT dns_id, session_id, flow_id, timestamp_ns,
-                        query_name, query_type, rcode, answers_json,
-                        latency_ms, process_id, source, confidence
-                 FROM dns_events
-                 WHERE flow_id = ?1 OR (?2 IS NOT NULL AND dns_id = ?2)
-                 ORDER BY timestamp_ns ASC, rowid ASC",
-            )
-            .map_err(db_err)?;
-        let dns_rows = dns_stmt
-            .query_map(params![flow.flow_id, flow.dns_event_id], row_to_dns)
-            .map_err(db_err)?;
-        let dns_events = collect_rows(dns_rows)?;
+        let dns_events = {
+            let mut dns_stmt = tx
+                .prepare(
+                    "SELECT dns_id, session_id, flow_id, timestamp_ns,
+                            query_name, query_type, rcode, answers_json,
+                            latency_ms, process_id, source, confidence
+                     FROM dns_events
+                     WHERE flow_id = ?1 OR (?2 IS NOT NULL AND dns_id = ?2)
+                     ORDER BY timestamp_ns ASC, rowid ASC",
+                )
+                .map_err(db_err)?;
+            let dns_rows = dns_stmt
+                .query_map(params![flow.flow_id, flow.dns_event_id], row_to_dns)
+                .map_err(db_err)?;
+            collect_rows(dns_rows)?
+        };
 
-        let mut tls_stmt = conn
-            .prepare(
-                "SELECT tls_id, flow_id, timestamp_ns, sni, tls_version, cipher_suite,
-                        alpn, handshake_ms, source, confidence
-                 FROM tls_sessions
-                 WHERE flow_id = ?1
-                 ORDER BY timestamp_ns ASC, rowid ASC",
-            )
-            .map_err(db_err)?;
-        let tls_rows = tls_stmt
-            .query_map(params![flow.flow_id], row_to_tls)
-            .map_err(db_err)?;
-        let tls_sessions = collect_rows(tls_rows)?;
+        let tls_sessions = {
+            let mut tls_stmt = tx
+                .prepare(
+                    "SELECT tls_id, flow_id, timestamp_ns, sni, tls_version, cipher_suite,
+                            alpn, handshake_ms, source, confidence
+                     FROM tls_sessions
+                     WHERE flow_id = ?1
+                     ORDER BY timestamp_ns ASC, rowid ASC",
+                )
+                .map_err(db_err)?;
+            let tls_rows = tls_stmt
+                .query_map(params![flow.flow_id], row_to_tls)
+                .map_err(db_err)?;
+            collect_rows(tls_rows)?
+        };
 
-        let mut http_stmt = conn
-            .prepare(
-                "SELECT http_id, flow_id, timestamp_ns, method, host, path,
-                        status_code, source, confidence
-                 FROM http_requests
-                 WHERE flow_id = ?1
-                 ORDER BY timestamp_ns ASC, rowid ASC",
-            )
-            .map_err(db_err)?;
-        let http_rows = http_stmt
-            .query_map(params![flow.flow_id], row_to_http)
-            .map_err(db_err)?;
-        let http_requests = collect_rows(http_rows)?;
+        let http_requests = {
+            let mut http_stmt = tx
+                .prepare(
+                    "SELECT http_id, flow_id, timestamp_ns, method, host, path,
+                            status_code, source, confidence
+                     FROM http_requests
+                     WHERE flow_id = ?1
+                     ORDER BY timestamp_ns ASC, rowid ASC",
+                )
+                .map_err(db_err)?;
+            let http_rows = http_stmt
+                .query_map(params![flow.flow_id], row_to_http)
+                .map_err(db_err)?;
+            collect_rows(http_rows)?
+        };
 
-        let packet_count_stored: i64 = conn
+        let packet_count_stored: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM packets WHERE flow_id = ?1",
                 params![flow.flow_id],
@@ -574,6 +584,8 @@ impl SqliteStore {
             )
             .map_err(db_err)?;
         let packet_count_stored = i64_to_u64(packet_count_stored)?;
+
+        tx.commit().map_err(db_err)?;
 
         let mut missing_evidence_notes = Vec::new();
         if flow.process_id.is_none() {
@@ -758,11 +770,14 @@ impl SqliteStore {
         &self,
         session_id: Option<&str>,
     ) -> Result<DashboardSnapshot, CoreError> {
-        let conn = self.lock_conn()?;
-        let settings = get_settings_conn(&conn)?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(db_err)?;
+        let settings = get_settings_conn(&tx)?;
         let session = match session_id {
-            Some(sid) => get_session_conn(&conn, sid)?,
-            None => get_latest_session_conn(&conn)?,
+            Some(sid) => get_session_conn(&tx, sid)?,
+            None => get_latest_session_conn(&tx)?,
         };
 
         let ring_buffer_bytes_cap = settings
@@ -770,6 +785,7 @@ impl SqliteStore {
             .saturating_mul(u64::from(settings.pcap_max_segments));
 
         let Some(sess) = session else {
+            tx.commit().map_err(db_err)?;
             return Ok(DashboardSnapshot {
                 session: None,
                 total_flows: 0,
@@ -802,7 +818,7 @@ impl SqliteStore {
         let sid = &sess.session_id;
 
         let total_flows = i64_to_u64(
-            conn.query_row(
+            tx.query_row(
                 "SELECT COUNT(*) FROM flows WHERE session_id = ?1",
                 params![sid],
                 |row| row.get(0),
@@ -811,7 +827,7 @@ impl SqliteStore {
         )?;
 
         let (total_packets, evicted_packets, packet_bytes) = {
-            let (cnt, evicted, bytes): (i64, i64, i64) = conn
+            let (cnt, evicted, bytes): (i64, i64, i64) = tx
                 .query_row(
                     "SELECT COUNT(*),
                             COALESCE(SUM(CASE WHEN raw_evicted != 0 THEN 1 ELSE 0 END), 0),
@@ -826,7 +842,7 @@ impl SqliteStore {
         };
 
         let flow_bytes = i64_to_u64(
-            conn.query_row(
+            tx.query_row(
                 "SELECT COALESCE(SUM(bytes_tx + bytes_rx), 0) FROM flows WHERE session_id = ?1",
                 params![sid],
                 |row| row.get(0),
@@ -839,9 +855,10 @@ impl SqliteStore {
             packet_bytes
         };
 
-        let throughput_series = query_throughput_series(&conn, sid)?;
-        let top_processes = query_top_processes(&conn, sid)?;
-        let top_remotes = query_top_remotes(&conn, sid)?;
+        let throughput_series = query_throughput_series(&tx, sid)?;
+        let top_processes = query_top_processes(&tx, sid)?;
+        let top_remotes = query_top_remotes(&tx, sid)?;
+        tx.commit().map_err(db_err)?;
 
         let packets_received_total: u64 = sess.adapters.iter().map(|a| a.packets_received).sum();
         let packets_dropped_total: u64 = sess.adapters.iter().map(|a| a.packets_dropped).sum();
@@ -2495,5 +2512,137 @@ mod tests {
 
         done.store(true, Ordering::Release);
         reader_handle.join().unwrap();
+    }
+
+    #[test]
+    fn separate_wal_connections_see_consistent_snapshot_and_flow_evidence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("netpath_wal_iso_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("wal_iso.db");
+
+        let writer = SqliteStore::open(&db_path).unwrap();
+        let reader = SqliteStore::open(&db_path).unwrap();
+
+        let session_id = Uuid::new_v4().to_string();
+        let session = CaptureSession {
+            session_id: session_id.clone(),
+            mode: CaptureMode::LiveNpcap,
+            adapters: vec![],
+            privacy_mode: PrivacyMode::MetadataFirst,
+            source_file_path: None,
+            source_file_sha256: None,
+            source_file_len: None,
+            started_at_ns: 1_000,
+            ended_at_ns: Some(2_000),
+        };
+        let flow_id = Uuid::new_v4().to_string();
+
+        let make_output = |seq: u64| {
+            let mut flow = FlowRecord::new_unattributed(
+                &session_id,
+                "Wi-Fi",
+                "TCP",
+                "10.0.0.2",
+                "1.1.1.1",
+                50000,
+                443,
+                1_000,
+            );
+            flow.flow_id = flow_id.clone();
+            flow.end_ns = 1_000 + (seq as i64);
+            flow.bytes_tx = seq * 100;
+            flow.packet_count = seq;
+
+            CorrelatedOutput {
+                packet: PacketRecord {
+                    packet_id: Uuid::new_v4().to_string(),
+                    session_id: session_id.clone(),
+                    flow_id: Some(flow_id.clone()),
+                    pcap_file: "seg_000001.pcapng".to_string(),
+                    pcap_packet_index: seq as u32,
+                    raw_evicted: false,
+                    timestamp_ns: 1_000 + (seq as i64),
+                    interface_name: "Wi-Fi".to_string(),
+                    direction: Direction::Egress,
+                    src_mac: None,
+                    dst_mac: None,
+                    src_ip: Some("10.0.0.2".to_string()),
+                    dst_ip: Some("1.1.1.1".to_string()),
+                    src_port: Some(50000),
+                    dst_port: Some(443),
+                    l4_protocol: "TCP".to_string(),
+                    app_protocol: None,
+                    orig_len: 100,
+                    captured_in_ram_len: 100,
+                    stored_len: 54,
+                    tcp_flags: None,
+                    seq_num: None,
+                    ack_num: None,
+                    payload_sha256: None,
+                    summary: "pkt".to_string(),
+                    source: "npcap".to_string(),
+                    confidence: Confidence::Unknown,
+                },
+                flow: Some(flow),
+                dns_event: None,
+                tls_session: None,
+                http_request: None,
+            }
+        };
+
+        writer
+            .with_write_tx(|tx| {
+                tx.upsert_session(&session)?;
+                tx.flush_batch(&[make_output(1)], &[])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let reader_sid = session_id.clone();
+        let reader_fid = flow_id.clone();
+
+        let reader_handle = std::thread::spawn(move || {
+            while !done_reader.load(Ordering::Acquire) {
+                let snap = reader.get_dashboard_snapshot(Some(&reader_sid)).unwrap();
+                let bucket_pkts: u64 = snap.throughput_series.iter().map(|b| b.packet_count).sum();
+                assert_eq!(
+                    snap.total_packets, bucket_pkts,
+                    "torn dashboard snapshot across WAL commits: total_packets={} vs bucket_pkts={}",
+                    snap.total_packets, bucket_pkts
+                );
+                assert_eq!(
+                    snap.total_bytes,
+                    snap.total_packets * 100,
+                    "torn flow_bytes vs total_packets in dashboard snapshot"
+                );
+
+                if let Some(ev) = reader.get_flow_evidence(&reader_fid).unwrap() {
+                    assert_eq!(
+                        ev.flow.packet_count, ev.packet_count_stored,
+                        "torn flow evidence across WAL commits: flow.packet_count={} vs stored={}",
+                        ev.flow.packet_count, ev.packet_count_stored
+                    );
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        for seq in 2..=120u64 {
+            let out = make_output(seq);
+            writer
+                .with_write_tx(|tx| {
+                    tx.flush_batch(&[out], &[])?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        done.store(true, Ordering::Release);
+        reader_handle.join().unwrap();
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

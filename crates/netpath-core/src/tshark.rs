@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::model::CoreError;
-use crate::pcap_io::compute_file_sha256_and_len;
+use crate::pcap_io::{compute_file_sha256_and_len, strip_windows_verbatim_prefix};
 
 /// Default Windows installation path for Wireshark's `tshark.exe`.
 pub const DEFAULT_WINDOWS_TSHARK_PATH: &str = r"C:\Program Files\Wireshark\tshark.exe";
@@ -71,7 +71,8 @@ pub fn inspect_packet_with_tshark_with_override(
         ));
     }
 
-    verify_source_file(pcap_path, expected_sha256, expected_len)?;
+    let normalized_pcap_path = strip_windows_verbatim_prefix(pcap_path.to_path_buf());
+    verify_source_file(&normalized_pcap_path, expected_sha256, expected_len)?;
 
     let tshark_path = detect_tshark_path(tshark_override).ok_or_else(|| {
         CoreError::ExternalToolUnavailable(
@@ -82,7 +83,7 @@ pub fn inspect_packet_with_tshark_with_override(
 
     let mut cmd = Command::new(&tshark_path);
     cmd.arg("-r")
-        .arg(pcap_path)
+        .arg(&normalized_pcap_path)
         .arg("-Y")
         .arg(format!("frame.number == {packet_index}"))
         .arg("-T")
@@ -142,13 +143,25 @@ fn verify_source_file(
     expected_sha256: Option<&str>,
     expected_len: Option<u64>,
 ) -> Result<(), CoreError> {
-    if !pcap_path.is_file() {
+    let meta = std::fs::metadata(pcap_path)
+        .map_err(|_| CoreError::SourceMissingOrModified(pcap_path.display().to_string()))?;
+    if !meta.is_file() {
         return Err(CoreError::SourceMissingOrModified(
             pcap_path.display().to_string(),
         ));
     }
 
-    if expected_sha256.is_some() || expected_len.is_some() {
+    if let Some(exp_len) = expected_len {
+        let actual_len = meta.len();
+        if actual_len != exp_len {
+            return Err(CoreError::SourceMissingOrModified(format!(
+                "{} (expected {exp_len} bytes, found {actual_len} bytes)",
+                pcap_path.display()
+            )));
+        }
+    }
+
+    if let Some(exp_sha) = expected_sha256 {
         let (actual_sha256, actual_len) = compute_file_sha256_and_len(pcap_path)
             .map_err(|_| CoreError::SourceMissingOrModified(pcap_path.display().to_string()))?;
 
@@ -160,13 +173,11 @@ fn verify_source_file(
                 )));
             }
         }
-        if let Some(exp_sha) = expected_sha256 {
-            if !actual_sha256.eq_ignore_ascii_case(exp_sha) {
-                return Err(CoreError::SourceMissingOrModified(format!(
-                    "{} (SHA-256 mismatch)",
-                    pcap_path.display()
-                )));
-            }
+        if !actual_sha256.eq_ignore_ascii_case(exp_sha) {
+            return Err(CoreError::SourceMissingOrModified(format!(
+                "{} (SHA-256 mismatch)",
+                pcap_path.display()
+            )));
         }
     }
 
@@ -206,15 +217,11 @@ fn run_command_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = stdout_reader {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_reader {
-                        let _ = h.join();
-                    }
+                    // Avoid blocking on reader joins if a grandchild process inherited pipe handles.
+                    drop(stdout_reader);
+                    drop(stderr_reader);
                     return Err(CoreError::ExternalToolTimeout(format!(
-                        "tshark timed out after {}s decoding frame #{packet_index}",
-                        timeout.as_secs()
+                        "tshark timed out after {timeout:?} decoding frame #{packet_index}"
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -222,12 +229,8 @@ fn run_command_with_timeout(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(h) = stdout_reader {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_reader {
-                    let _ = h.join();
-                }
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return Err(CoreError::ExternalToolUnavailable(format!(
                     "Failed waiting for tshark: {err}"
                 )));
@@ -340,6 +343,33 @@ mod tests {
 
         let timeout_err = run_command_with_timeout(slow_cmd, Duration::from_millis(120), 1)
             .expect_err("slow child must hit timeout and be killed");
-        assert!(matches!(timeout_err, CoreError::ExternalToolTimeout(_)));
+        match timeout_err {
+            CoreError::ExternalToolTimeout(msg) => {
+                assert!(
+                    msg.contains("120ms"),
+                    "expected sub-second timeout message to include 120ms, got: {msg}"
+                );
+            }
+            other => panic!("expected ExternalToolTimeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tshark_accepts_windows_verbatim_canonical_path() {
+        let path = fixture_pcapng();
+        let (sha256, file_len) = compute_file_sha256_and_len(&path).expect("hash fixture");
+        let canonical = std::fs::canonicalize(&path).expect("canonicalize fixture");
+        #[cfg(windows)]
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "expected canonicalize on Windows to produce \\\\?\\ prefix: {}",
+            canonical.display()
+        );
+
+        let decoded = inspect_packet_with_tshark(&canonical, 1, Some(&sha256), Some(file_len))
+            .expect("tshark wrapper must strip verbatim prefix before invoking tshark.exe");
+        assert_eq!(decoded["source"], "tshark_cli");
+        assert_eq!(decoded["frame_number"], 1);
+        assert!(decoded["packet"]["_source"]["layers"]["dns"].is_object());
     }
 }
