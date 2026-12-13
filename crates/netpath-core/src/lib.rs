@@ -3,6 +3,7 @@
 pub mod catalogs;
 pub mod correlator;
 pub mod decoder;
+pub mod enrichment;
 pub mod ipc;
 pub mod lan_discovery;
 pub mod model;
@@ -15,6 +16,7 @@ pub mod win_telemetry;
 pub use catalogs::*;
 pub use correlator::*;
 pub use decoder::*;
+pub use enrichment::*;
 pub use ipc::*;
 pub use lan_discovery::*;
 pub use model::*;
