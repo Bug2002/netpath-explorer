@@ -6,6 +6,8 @@ pub mod model;
 pub mod pcap_io;
 pub mod privacy;
 pub mod storage;
+pub mod tshark;
+pub mod win_telemetry;
 
 pub use correlator::*;
 pub use decoder::*;
@@ -13,3 +15,5 @@ pub use model::*;
 pub use pcap_io::*;
 pub use privacy::*;
 pub use storage::*;
+pub use tshark::*;
+pub use win_telemetry::*;
