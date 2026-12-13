@@ -253,6 +253,11 @@ export interface AppSettings {
   global_bpf_filter: string | null;
   selected_adapters: AdapterCaptureConfig[];
   tshark_path_override: string | null;
+  geoip_dir: string | null;
+  online_enrichment_opt_in: boolean;
+  ripe_atlas_api_key: string | null;
+  traceroute_max_hops: number;
+  traceroute_timeout_ms: number;
 }
 
 export type PacketReadResult =
@@ -369,4 +374,170 @@ export interface PacketFilter {
   search?: string | null;
   limit?: number | null;
   offset?: number | null;
+}
+
+export type DeviceType =
+  | "local_host"
+  | "adapter"
+  | "router"
+  | "gateway"
+  | "lan_neighbor"
+  | "transit_hop"
+  | "internet_exchange"
+  | "cdn_edge"
+  | "cloud_server"
+  | "unknown";
+
+export type TopologyLayer = "physical" | "network" | "service";
+
+export type LinkStatus = "up" | "down" | "unknown";
+
+export type ProbeProtocol = "icmp" | "ripe_atlas";
+
+export interface SubmarineCable {
+  cable_id: string;
+  name: string;
+  region: string;
+  landing_countries: string[];
+  coordinates: [number, number][];
+}
+
+export interface Device {
+  device_id: string;
+  device_type: DeviceType;
+  name: string | null;
+  vendor: string | null;
+  model: string | null;
+  mac_addresses: string[];
+  ips: string[];
+  rdns_hostname: string | null;
+  asn: number | null;
+  as_org: string | null;
+  country: string | null;
+  discovery_method: string;
+  confidence: Confidence;
+  first_seen_ns: number;
+  last_seen_ns: number;
+  missing_notes: string[];
+}
+
+export interface LinkRecord {
+  link_id: string;
+  layer: TopologyLayer;
+  src_device_id: string;
+  dst_device_id: string;
+  medium: string | null;
+  status: LinkStatus;
+  rtt_ms: number | null;
+  estimated: boolean;
+  cable_name: string | null;
+  confidence: Confidence;
+  source: string;
+}
+
+export interface GeoRecord {
+  ip: string;
+  lat: number | null;
+  lon: number | null;
+  accuracy_radius_km: number | null;
+  country: string | null;
+  city: string | null;
+  asn: number | null;
+  as_org: string | null;
+  cdn_provider: string | null;
+  ixp_name: string | null;
+  is_anycast_or_cdn: boolean;
+  is_private_or_reserved: boolean;
+  source: string;
+  confidence: Confidence;
+  observed_at_ns: number;
+}
+
+export interface RouteHop {
+  hop_id: string;
+  trace_id: string;
+  ttl: number;
+  hop_ip: string | null;
+  rdns_hostname: string | null;
+  rtt_min_ms: number | null;
+  rtt_avg_ms: number | null;
+  rtt_max_ms: number | null;
+  probes_sent: number;
+  probes_received: number;
+  is_unknown_hop: boolean;
+  asn: number | null;
+  as_org: string | null;
+  geo: GeoRecord | null;
+  estimated_cable: string | null;
+  ixp_name: string | null;
+  confidence: Confidence;
+}
+
+export interface RouteTrace {
+  trace_id: string;
+  session_id: string | null;
+  flow_id: string | null;
+  target_ip: string;
+  target_host: string | null;
+  probe_protocol: ProbeProtocol;
+  tcp_reachable: boolean | null;
+  tcp_probe_port: number | null;
+  tcp_connect_ms: number | null;
+  max_hops: number;
+  reached_target: boolean;
+  asymmetric_divergence: boolean;
+  divergence_note: string | null;
+  started_at_ns: number;
+  ended_at_ns: number;
+  source: string;
+  hops: RouteHop[];
+}
+
+export interface GatewayRoute {
+  interface_luid: number;
+  interface_alias: string;
+  destination_prefix: string;
+  next_hop: string | null;
+  metric: number;
+  is_default: boolean;
+  observed_at_ns: number;
+}
+
+export interface LanNeighbor {
+  interface_luid: number;
+  interface_alias: string;
+  ip_address: string;
+  mac_address: string | null;
+  vendor: string | null;
+  state: string;
+  is_router: boolean;
+  observed_at_ns: number;
+}
+
+export interface ArpConflict {
+  conflict_id: string;
+  interface_luid: number;
+  interface_alias: string;
+  ip_address: string;
+  previous_mac: string;
+  observed_mac: string;
+  detected_at_ns: number;
+  source: string;
+  confidence: Confidence;
+}
+
+export interface LanDiscoverySnapshot {
+  observed_at_ns: number;
+  gateways: GatewayRoute[];
+  neighbors: LanNeighbor[];
+  arp_conflicts: ArpConflict[];
+  source: string;
+}
+
+export interface TopologyGraph {
+  generated_at_ns: number;
+  devices: Device[];
+  links: LinkRecord[];
+  arp_conflicts: ArpConflict[];
+  active_traces: RouteTrace[];
 }

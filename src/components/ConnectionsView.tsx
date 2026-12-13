@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Cpu, Layers, Search } from "lucide-react";
+import { Cpu, Layers, Route, Search } from "lucide-react";
 import type { FlowFilter, FlowRecord, SocketSnapshot } from "../types/netpath";
 import {
   confidenceBadgeClass,
@@ -16,6 +16,7 @@ interface ConnectionsViewProps {
   onChangeFilter: (next: FlowFilter) => void;
   selectedFlowId: string | null;
   onSelectFlow: (flowId: string) => void;
+  onTraceEndpoint?: (ip: string, port: number | null, flowId?: string | null) => void;
 }
 
 export function ConnectionsView({
@@ -25,6 +26,7 @@ export function ConnectionsView({
   onChangeFilter,
   selectedFlowId,
   onSelectFlow,
+  onTraceEndpoint,
 }: ConnectionsViewProps) {
   const [subTab, setSubTab] = useState<"flows" | "sockets">(
     flows.length > 0 ? "flows" : "sockets",
@@ -173,12 +175,13 @@ export function ConnectionsView({
                   <th className="px-3 py-2 text-right">Pkts / Retx</th>
                   <th className="px-3 py-2 text-right">RTT</th>
                   <th className="px-3 py-2">Confidence</th>
+                  <th className="px-3 py-2 text-right">Path</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1E2B3A]/70 font-mono-tabular">
                 {flows.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-4 py-8 text-center font-sans text-slate-400">
+                    <td colSpan={10} className="px-4 py-8 text-center font-sans text-slate-400">
                       No captured or imported flows match the current filter. Switch to{" "}
                       <strong>Live OS Sockets</strong> or start Npcap capture / import a PCAP.
                     </td>
@@ -252,6 +255,28 @@ export function ConnectionsView({
                             {flow.attribution_confidence}
                           </span>
                         </td>
+                        <td className="px-3 py-2 text-right font-sans">
+                          {onTraceEndpoint && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onTraceEndpoint(
+                                  flow.dst_ip,
+                                  flow.protocol === "TCP" && flow.dst_port > 0
+                                    ? flow.dst_port
+                                    : null,
+                                  flow.flow_id,
+                                );
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-500/20"
+                              title={`Trace route to ${flow.dst_ip}`}
+                            >
+                              <Route className="h-3 w-3" />
+                              Trace
+                            </button>
+                          )}
+                        </td>
                       </tr>
                     );
                   })
@@ -278,12 +303,13 @@ export function ConnectionsView({
                   <th className="px-3 py-2">State</th>
                   <th className="px-3 py-2">Executable Path</th>
                   <th className="px-3 py-2">Confidence</th>
+                  <th className="px-3 py-2 text-right">Path</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1E2B3A]/70 font-mono-tabular">
                 {filteredSockets.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center font-sans text-slate-400">
+                    <td colSpan={8} className="px-4 py-8 text-center font-sans text-slate-400">
                       No active Windows sockets match the current filter.
                     </td>
                   </tr>
@@ -332,6 +358,28 @@ export function ConnectionsView({
                         >
                           {sock.confidence}
                         </span>
+                      </td>
+                      <td className="px-3 py-2 text-right font-sans">
+                        {onTraceEndpoint && sock.remote_ip && sock.remote_ip !== "0.0.0.0" && sock.remote_ip !== "::" ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onTraceEndpoint(
+                                sock.remote_ip!,
+                                sock.protocol === "TCP" && (sock.remote_port ?? 0) > 0
+                                  ? sock.remote_port
+                                  : null,
+                                null,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-medium text-cyan-200 hover:bg-cyan-500/20"
+                          >
+                            <Route className="h-3 w-3" />
+                            Trace
+                          </button>
+                        ) : (
+                          <span className="text-[10px] text-slate-600">—</span>
+                        )}
                       </td>
                     </tr>
                   ))

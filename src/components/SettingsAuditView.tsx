@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { RefreshCw, Save, Shield, Trash2 } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { FolderOpen, Globe, RefreshCw, Save, Shield, Trash2 } from "lucide-react";
 import type {
   AdapterCaptureConfig,
   AdapterInfo,
@@ -306,6 +307,116 @@ export function SettingsAuditView({
               className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
             />
           </label>
+
+          <div className="border-t border-[#1E2B3A] pt-3 space-y-2.5">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+              <Globe className="h-3.5 w-3.5 text-teal-300" />
+              Stage 2 Path &amp; GeoIP Enrichment Policy
+            </div>
+
+            <div>
+              <span className="text-slate-400">
+                Local MaxMind MMDB Directory (GeoLite2-City.mmdb / GeoLite2-ASN.mmdb)
+              </span>
+              <div className="mt-1 flex gap-2">
+                <input
+                  type="text"
+                  value={draft.geoip_dir ?? ""}
+                  onChange={(e) => setDraft({ ...draft, geoip_dir: e.target.value || null })}
+                  placeholder="Optional local directory for offline IP geolocation/ASN"
+                  className="flex-1 rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const dir = await open({ directory: true, multiple: false });
+                    if (typeof dir === "string" && dir.trim()) {
+                      setDraft({ ...draft, geoip_dir: dir });
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-200 hover:bg-[#16202C]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Browse
+                </button>
+              </div>
+            </div>
+
+            <label className="flex cursor-pointer items-start gap-2.5 rounded border border-[#1E2B3A] bg-[#0B1016] p-2.5">
+              <input
+                type="checkbox"
+                checked={draft.online_enrichment_opt_in}
+                onChange={(e) =>
+                  setDraft({ ...draft, online_enrichment_opt_in: e.target.checked })
+                }
+                className="mt-0.5 accent-emerald-400"
+              />
+              <div>
+                <div className="font-semibold text-slate-100">
+                  Enable External Online Lookups (RDAP / RIPEstat / RIPE Atlas)
+                </div>
+                <p className="mt-0.5 text-slate-400">
+                  Off by default. Executes strictly on explicit click for public routable IPs only
+                  (private, loopback, link-local, and CGNAT IPs remain blocked).
+                </p>
+              </div>
+            </label>
+
+            <label className="block">
+              <span className="text-slate-400">RIPE Atlas API Key (optional)</span>
+              <input
+                type="password"
+                value={draft.ripe_atlas_api_key ?? ""}
+                onChange={(e) =>
+                  setDraft({ ...draft, ripe_atlas_api_key: e.target.value || null })
+                }
+                placeholder="Optional key for private/authenticated RIPE Atlas queries"
+                className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular placeholder:text-slate-600 focus:border-cyan-500/60 focus:outline-none"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block">
+                <span className="text-slate-400">Traceroute Max Hops (1–64)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={64}
+                  value={draft.traceroute_max_hops}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      traceroute_max_hops: Math.max(
+                        1,
+                        Math.min(64, Number(e.target.value) || 30),
+                      ),
+                    })
+                  }
+                  className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular focus:border-cyan-500/60 focus:outline-none"
+                />
+              </label>
+              <label className="block">
+                <span className="text-slate-400">Probe Timeout (ms)</span>
+                <input
+                  type="number"
+                  min={100}
+                  max={10000}
+                  step={100}
+                  value={draft.traceroute_timeout_ms}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      traceroute_timeout_ms: Math.max(
+                        100,
+                        Math.min(10000, Number(e.target.value) || 1500),
+                      ),
+                    })
+                  }
+                  className="mt-1 w-full rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-100 font-mono-tabular focus:border-cyan-500/60 focus:outline-none"
+                />
+              </label>
+            </div>
+          </div>
         </div>
 
         <div className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs space-y-3">

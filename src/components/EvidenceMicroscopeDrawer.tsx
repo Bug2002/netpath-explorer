@@ -1,4 +1,4 @@
-import { ArrowRight, Cpu, Globe, Lock, ShieldQuestion, X } from "lucide-react";
+import { ArrowRight, Cpu, Globe, Lock, Route, ShieldQuestion, X } from "lucide-react";
 import type { FlowEvidence } from "../types/netpath";
 import {
   confidenceBadgeClass,
@@ -15,6 +15,7 @@ interface EvidenceMicroscopeDrawerProps {
   error: string | null;
   onClose: () => void;
   onInspectPackets: (flowId: string) => void;
+  onTraceTarget?: (ip: string, port: number | null, flowId: string) => void;
 }
 
 export function EvidenceMicroscopeDrawer({
@@ -23,6 +24,7 @@ export function EvidenceMicroscopeDrawer({
   error,
   onClose,
   onInspectPackets,
+  onTraceTarget,
 }: EvidenceMicroscopeDrawerProps) {
   if (!evidence && !loading && !error) return null;
 
@@ -69,14 +71,34 @@ export function EvidenceMicroscopeDrawer({
                     {evidence.flow.interface_name}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onInspectPackets(evidence.flow.flow_id)}
-                  className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25"
-                >
-                  Inspect Packets ({evidence.packet_count_stored})
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onTraceTarget && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onTraceTarget(
+                          evidence.flow.dst_ip,
+                          evidence.flow.protocol === "TCP" && evidence.flow.dst_port > 0
+                            ? evidence.flow.dst_port
+                            : null,
+                          evidence.flow.flow_id,
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                    >
+                      <Route className="h-3.5 w-3.5" />
+                      Trace Route
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onInspectPackets(evidence.flow.flow_id)}
+                    className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25"
+                  >
+                    Inspect Packets ({evidence.packet_count_stored})
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
 
               <div className="mt-2.5 rounded bg-[#0B1016] p-2.5 font-mono-tabular text-slate-100">

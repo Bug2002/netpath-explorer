@@ -11,11 +11,16 @@ import type {
   FlowEvidence,
   FlowFilter,
   FlowRecord,
+  GeoRecord,
   HostDashboardSnapshot,
+  LanDiscoverySnapshot,
   PacketDetail,
   PacketFilter,
   PacketRecord,
+  RouteTrace,
   SocketSnapshot,
+  SubmarineCable,
+  TopologyGraph,
 } from "../types/netpath";
 
 export const netpathApi = {
@@ -81,6 +86,43 @@ export const netpathApi = {
 
   resetSessionData(): Promise<void> {
     return invoke<void>("reset_session_data");
+  },
+
+  discoverLan(): Promise<LanDiscoverySnapshot> {
+    return invoke<LanDiscoverySnapshot>("discover_lan");
+  },
+
+  traceRoute(
+    target: string,
+    tcpPort: number | null = null,
+    sessionId: string | null = null,
+    flowId: string | null = null,
+  ): Promise<RouteTrace> {
+    return invoke<RouteTrace>("trace_route", { target, tcpPort, sessionId, flowId });
+  },
+
+  listRouteTraces(limit: number | null = 50): Promise<RouteTrace[]> {
+    return invoke<RouteTrace[]>("list_route_traces", { limit });
+  },
+
+  getRouteTrace(traceId: string): Promise<RouteTrace | null> {
+    return invoke<RouteTrace | null>("get_route_trace", { traceId });
+  },
+
+  enrichIpOnline(ip: string): Promise<GeoRecord> {
+    return invoke<GeoRecord>("enrich_ip_online", { ip });
+  },
+
+  queryRipeAtlas(targetIp: string, localTraceId: string | null = null): Promise<RouteTrace[]> {
+    return invoke<RouteTrace[]>("query_ripe_atlas", { targetIp, localTraceId });
+  },
+
+  getTopology(sessionId: string | null = null): Promise<TopologyGraph> {
+    return invoke<TopologyGraph>("get_topology", { sessionId });
+  },
+
+  getSubmarineCables(): Promise<SubmarineCable[]> {
+    return invoke<SubmarineCable[]>("get_submarine_cables");
   },
 
   onCaptureStats(handler: (ev: CaptureStatsEvent) => void): Promise<UnlistenFn> {

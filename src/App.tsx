@@ -4,16 +4,22 @@ import {
   Activity,
   AlertOctagon,
   FileSearch,
+  GitFork,
+  Globe,
   Network,
+  Radar,
   Settings,
   X,
 } from "lucide-react";
 import { netpathApi } from "./api/tauri";
 import { ConnectionsView } from "./components/ConnectionsView";
 import { EvidenceMicroscopeDrawer } from "./components/EvidenceMicroscopeDrawer";
+import { GlobalMapView } from "./components/GlobalMapView";
+import { InfrastructureExplorerView } from "./components/InfrastructureExplorerView";
 import { LiveMonitorView } from "./components/LiveMonitorView";
 import { PacketInspectorView } from "./components/PacketInspectorView";
 import { SettingsAuditView } from "./components/SettingsAuditView";
+import { TopologyDiagramView } from "./components/TopologyDiagramView";
 import { TopStatusRail } from "./components/TopStatusRail";
 import type {
   AdapterCaptureConfig,
@@ -25,12 +31,23 @@ import type {
   FlowFilter,
   FlowRecord,
   HostDashboardSnapshot,
+  LanDiscoverySnapshot,
   PacketFilter,
   PacketRecord,
+  RouteTrace,
   SocketSnapshot,
+  SubmarineCable,
+  TopologyGraph,
 } from "./types/netpath";
 
-type ScreenTab = "monitor" | "connections" | "packets" | "settings";
+type ScreenTab =
+  | "monitor"
+  | "connections"
+  | "infrastructure"
+  | "topology"
+  | "map"
+  | "packets"
+  | "settings";
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ScreenTab>("monitor");
@@ -56,6 +73,16 @@ export function App() {
   const [isStarting, setIsStarting] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+
+  const [lanSnapshot, setLanSnapshot] = useState<LanDiscoverySnapshot | null>(null);
+  const [traces, setTraces] = useState<RouteTrace[]>([]);
+  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const [topology, setTopology] = useState<TopologyGraph | null>(null);
+  const [cables, setCables] = useState<SubmarineCable[]>([]);
+  const [isTracing, setIsTracing] = useState(false);
+  const [isRefreshingLan, setIsRefreshingLan] = useState(false);
+  const [isComparingAtlas, setIsComparingAtlas] = useState(false);
+  const [isRefreshingTopology, setIsRefreshingTopology] = useState(false);
 
   const effectiveSessionId = selectedSessionId ?? snapshot?.session?.session_id ?? null;
 
@@ -102,6 +129,12 @@ export function App() {
   useEffect(() => {
     void refreshSettingsAndAdapters();
     void refreshCoreViews();
+    void Promise.all([
+      netpathApi.discoverLan().then(setLanSnapshot),
+      netpathApi.listRouteTraces(50).then(setTraces),
+      netpathApi.getTopology(null).then(setTopology),
+      netpathApi.getSubmarineCables().then(setCables),
+    ]).catch((err) => setBannerError(String(err)));
   }, [refreshSettingsAndAdapters, refreshCoreViews]);
 
   // Keep flows, packets, and sockets refreshed smoothly while viewing active sessions.
@@ -258,12 +291,106 @@ export function App() {
     setSelectedSessionId(null);
     setSelectedFlowId(null);
     setFlowEvidence(null);
+    setSelectedTraceId(null);
+    setTraces([]);
+    const [lan, topo] = await Promise.all([
+      netpathApi.discoverLan().catch(() => null),
+      netpathApi.getTopology(null).catch(() => null),
+    ]);
+    if (lan) setLanSnapshot(lan);
+    if (topo) setTopology(topo);
     await refreshCoreViews();
+  };
+
+  const refreshStage2Views = useCallback(async () => {
+    const [lan, traceList, topo] = await Promise.all([
+      netpathApi.discoverLan(),
+      netpathApi.listRouteTraces(50),
+      netpathApi.getTopology(effectiveSessionId),
+    ]);
+    setLanSnapshot(lan);
+    setTraces(traceList);
+    setTopology(topo);
+  }, [effectiveSessionId]);
+
+  const handleTraceTarget = async (
+    target: string,
+    tcpPort: number | null = null,
+    flowId: string | null = null,
+  ) => {
+    setIsTracing(true);
+    setBannerError(null);
+    try {
+      const trace = await netpathApi.traceRoute(
+        target,
+        tcpPort,
+        effectiveSessionId,
+        flowId,
+      );
+      setSelectedTraceId(trace.trace_id);
+      await refreshStage2Views();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+      setActiveTab("infrastructure");
+    } finally {
+      setIsTracing(false);
+    }
+  };
+
+  const handleRefreshLan = async () => {
+    setIsRefreshingLan(true);
+    try {
+      const lan = await netpathApi.discoverLan();
+      setLanSnapshot(lan);
+      const topo = await netpathApi.getTopology(effectiveSessionId);
+      setTopology(topo);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsRefreshingLan(false);
+    }
+  };
+
+  const handleCompareRipeAtlas = async (targetIp: string, localTraceId: string) => {
+    setIsComparingAtlas(true);
+    try {
+      const atlasTraces = await netpathApi.queryRipeAtlas(targetIp, localTraceId);
+      await refreshStage2Views();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+      if (atlasTraces.length === 0) {
+        setBannerError(`No recent public RIPE Atlas traceroute measurements found for ${targetIp}.`);
+      } else {
+        setSelectedTraceId(atlasTraces[0].trace_id);
+      }
+    } finally {
+      setIsComparingAtlas(false);
+    }
+  };
+
+  const handleEnrichIpOnline = async (ip: string) => {
+    const geo = await netpathApi.enrichIpOnline(ip);
+    await refreshStage2Views();
+    await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    return geo;
+  };
+
+  const handleRefreshTopology = async () => {
+    setIsRefreshingTopology(true);
+    try {
+      const topo = await netpathApi.getTopology(effectiveSessionId);
+      setTopology(topo);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsRefreshingTopology(false);
+    }
   };
 
   const navItems: { id: ScreenTab; label: string; icon: typeof Activity }[] = [
     { id: "monitor", label: "Live Monitor", icon: Activity },
     { id: "connections", label: "Connections", icon: Network },
+    { id: "infrastructure", label: "Infrastructure", icon: Radar },
+    { id: "topology", label: "Topology Graph", icon: GitFork },
+    { id: "map", label: "Global Map", icon: Globe },
     { id: "packets", label: "Packet Inspector", icon: FileSearch },
     { id: "settings", label: "Settings & Audit", icon: Settings },
   ];
@@ -352,6 +479,51 @@ export function App() {
               onChangeFilter={setFlowFilter}
               selectedFlowId={selectedFlowId}
               onSelectFlow={handleSelectFlow}
+              onTraceEndpoint={(ip, port, fid) => {
+                void handleTraceTarget(ip, port, fid ?? null).catch((err) =>
+                  setBannerError(String(err)),
+                );
+              }}
+            />
+          )}
+
+          {activeTab === "infrastructure" && (
+            <InfrastructureExplorerView
+              lanSnapshot={lanSnapshot}
+              traces={traces}
+              selectedTraceId={selectedTraceId}
+              onSelectTrace={setSelectedTraceId}
+              onlineOptIn={settings?.online_enrichment_opt_in ?? false}
+              tracing={isTracing}
+              refreshingLan={isRefreshingLan}
+              comparingAtlas={isComparingAtlas}
+              onTraceTarget={(target, port) => handleTraceTarget(target, port, null)}
+              onRefreshLan={handleRefreshLan}
+              onCompareRipeAtlas={handleCompareRipeAtlas}
+              onEnrichIpOnline={handleEnrichIpOnline}
+            />
+          )}
+
+          {activeTab === "topology" && (
+            <TopologyDiagramView
+              topology={topology}
+              onlineOptIn={settings?.online_enrichment_opt_in ?? false}
+              loading={isRefreshingTopology}
+              onRefresh={handleRefreshTopology}
+              onTraceIp={(ip) => handleTraceTarget(ip, null, null)}
+              onEnrichIpOnline={handleEnrichIpOnline}
+            />
+          )}
+
+          {activeTab === "map" && (
+            <GlobalMapView
+              traces={traces}
+              selectedTraceId={selectedTraceId}
+              onSelectTrace={setSelectedTraceId}
+              cables={cables}
+              onlineOptIn={settings?.online_enrichment_opt_in ?? false}
+              onTraceIp={(ip) => handleTraceTarget(ip, null, null)}
+              onEnrichIpOnline={handleEnrichIpOnline}
             />
           )}
 
@@ -391,6 +563,13 @@ export function App() {
           setActiveTab("packets");
           setSelectedFlowId(null);
           setFlowEvidence(null);
+        }}
+        onTraceTarget={(ip, port, flowId) => {
+          setSelectedFlowId(null);
+          setFlowEvidence(null);
+          void handleTraceTarget(ip, port, flowId).catch((err) =>
+            setBannerError(String(err)),
+          );
         }}
       />
     </div>
