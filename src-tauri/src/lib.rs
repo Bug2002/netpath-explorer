@@ -45,6 +45,14 @@ pub fn run() {
             commands::query_ripe_atlas,
             commands::get_topology,
             commands::get_submarine_cables,
+            commands::list_l2_discoveries,
+            commands::save_snmp_target,
+            commands::list_snmp_targets,
+            commands::delete_snmp_target,
+            commands::poll_snmp_target,
+            commands::import_inventory_file,
+            commands::list_inventory_assets,
+            commands::list_device_interfaces,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build NETPATH EXPLORER Tauri application");

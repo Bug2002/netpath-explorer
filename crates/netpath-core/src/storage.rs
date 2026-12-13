@@ -14,9 +14,10 @@ use uuid::Uuid;
 use crate::correlator::CorrelatedOutput;
 use crate::model::{
     AdapterCaptureStats, AppSettings, ArpConflict, AuditLogEntry, CaptureMode, CaptureSession,
-    Confidence, CoreError, Device, DeviceType, Direction, DnsEvent, FlowEvidence, FlowRecord,
-    GeoRecord, HttpRequest, LinkRecord, LinkStatus, PacketRecord, PrivacyMode, ProbeProtocol,
-    ProcessRecord, RouteHop, RouteTrace, SensorHealth, TlsSession, TopologyLayer,
+    Confidence, CoreError, Device, DeviceInterface, DeviceType, Direction, DnsEvent, FlowEvidence,
+    FlowRecord, GeoRecord, HttpRequest, InventoryAsset, L2DiscoveryEvent, L2DiscoveryProtocol,
+    LinkRecord, LinkStatus, PacketRecord, PrivacyMode, ProbeProtocol, ProcessRecord, RouteHop,
+    RouteTrace, SensorHealth, SnmpPollResult, SnmpTargetConfig, TlsSession, TopologyLayer,
 };
 
 const MIN_SEGMENT_BYTES: u64 = 512;
@@ -1000,12 +1001,12 @@ impl SqliteStore {
                     device_id, device_type, name, vendor, model,
                     mac_addresses_json, ips_json, rdns_hostname, asn, as_org,
                     country, discovery_method, confidence, first_seen_ns, last_seen_ns,
-                    missing_notes_json
+                    missing_notes_json, serial_number, firmware, site, rack, uptime_seconds
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15,
-                    ?16
+                    ?16, ?17, ?18, ?19, ?20, ?21
                 )",
                 params![
                     dev.device_id,
@@ -1024,6 +1025,11 @@ impl SqliteStore {
                     dev.first_seen_ns,
                     dev.last_seen_ns,
                     serde_json::to_string(&dev.missing_notes)?,
+                    dev.serial_number,
+                    dev.firmware,
+                    dev.site,
+                    dev.rack,
+                    dev.uptime_seconds.map(u64_to_i64).transpose()?,
                 ],
             )
             .map_err(db_err)?;
@@ -1033,8 +1039,9 @@ impl SqliteStore {
             tx.execute(
                 "INSERT INTO links (
                     link_id, layer, src_device_id, dst_device_id, medium,
-                    status, rtt_ms, estimated, cable_name, confidence, source
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    status, rtt_ms, estimated, cable_name, confidence, source,
+                    src_port, dst_port, vlan_id, speed_bps
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     link.link_id,
                     topology_layer_to_str(link.layer),
@@ -1047,6 +1054,10 @@ impl SqliteStore {
                     link.cable_name,
                     confidence_to_str(link.confidence),
                     link.source,
+                    link.src_port,
+                    link.dst_port,
+                    link.vlan_id.map(i64::from),
+                    link.speed_bps.map(u64_to_i64).transpose()?,
                 ],
             )
             .map_err(db_err)?;
@@ -1064,7 +1075,7 @@ impl SqliteStore {
                 "SELECT device_id, device_type, name, vendor, model,
                         mac_addresses_json, ips_json, rdns_hostname, asn, as_org,
                         country, discovery_method, confidence, first_seen_ns, last_seen_ns,
-                        missing_notes_json
+                        missing_notes_json, serial_number, firmware, site, rack, uptime_seconds
                  FROM devices
                  ORDER BY rowid ASC",
             )
@@ -1079,12 +1090,310 @@ impl SqliteStore {
         let mut stmt = conn
             .prepare_cached(
                 "SELECT link_id, layer, src_device_id, dst_device_id, medium,
-                        status, rtt_ms, estimated, cable_name, confidence, source
+                        status, rtt_ms, estimated, cable_name, confidence, source,
+                        src_port, dst_port, vlan_id, speed_bps
                  FROM links
                  ORDER BY rowid ASC",
             )
             .map_err(db_err)?;
         let rows = stmt.query_map([], row_to_link).map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Lists passive LLDP/CDP discovery events optionally filtered by `session_id`.
+    pub fn list_l2_discoveries(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<L2DiscoveryEvent>, CoreError> {
+        let conn = self.lock_conn()?;
+        if let Some(sid) = session_id {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_id, session_id, packet_id, interface_name, protocol,
+                            src_mac, chassis_id, system_name, system_description,
+                            port_id, port_description, management_ip, native_vlan,
+                            capabilities_json, observed_at_ns, confidence
+                     FROM l2_discoveries
+                     WHERE session_id = ?1
+                     ORDER BY observed_at_ns DESC, rowid DESC
+                     LIMIT 250",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![sid], row_to_l2_discovery)
+                .map_err(db_err)?;
+            collect_rows(rows)
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_id, session_id, packet_id, interface_name, protocol,
+                            src_mac, chassis_id, system_name, system_description,
+                            port_id, port_description, management_ip, native_vlan,
+                            capabilities_json, observed_at_ns, confidence
+                     FROM l2_discoveries
+                     ORDER BY observed_at_ns DESC, rowid DESC
+                     LIMIT 250",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map([], row_to_l2_discovery).map_err(db_err)?;
+            collect_rows(rows)
+        }
+    }
+
+    /// Inserts or updates an operator-configured SNMPv2c target.
+    pub fn save_snmp_target(&self, target: &SnmpTargetConfig) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO snmp_targets (
+                target_id, host, port, community, label, enabled, timeout_ms,
+                last_polled_ns, last_status, last_device_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+            ON CONFLICT(target_id) DO UPDATE SET
+                host = excluded.host,
+                port = excluded.port,
+                community = excluded.community,
+                label = excluded.label,
+                enabled = excluded.enabled,
+                timeout_ms = excluded.timeout_ms,
+                last_polled_ns = COALESCE(excluded.last_polled_ns, snmp_targets.last_polled_ns),
+                last_status = COALESCE(excluded.last_status, snmp_targets.last_status)",
+            params![
+                target.target_id,
+                target.host,
+                i64::from(target.port),
+                target.community,
+                target.label,
+                i64::from(target.enabled),
+                i64::from(target.timeout_ms),
+                target.last_polled_ns,
+                target.last_status,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Fetches a single SNMPv2c target configuration by ID.
+    pub fn get_snmp_target(&self, target_id: &str) -> Result<Option<SnmpTargetConfig>, CoreError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT target_id, host, port, community, label, enabled, timeout_ms,
+                    last_polled_ns, last_status
+             FROM snmp_targets
+             WHERE target_id = ?1",
+            params![target_id],
+            row_to_snmp_target,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Lists all configured SNMPv2c targets.
+    pub fn list_snmp_targets(&self) -> Result<Vec<SnmpTargetConfig>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT target_id, host, port, community, label, enabled, timeout_ms,
+                        last_polled_ns, last_status
+                 FROM snmp_targets
+                 ORDER BY rowid ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_snmp_target).map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Deletes an SNMPv2c target configuration by ID.
+    pub fn delete_snmp_target(&self, target_id: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM snmp_targets WHERE target_id = ?1", params![target_id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Persists the outcome of an SNMPv2c poll (device snapshot, interfaces, LLDP neighbors, and status).
+    pub fn record_snmp_poll_result(&self, result: &SnmpPollResult) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+
+        let device_json = serde_json::to_string(&result.device)?;
+        tx.execute(
+            "UPDATE snmp_targets
+             SET last_polled_ns = ?2,
+                 last_status = ?3,
+                 last_device_json = ?4
+             WHERE target_id = ?1",
+            params![
+                result.target_id,
+                result.polled_at_ns,
+                format!("OK ({} interfaces)", result.interfaces.len()),
+                device_json,
+            ],
+        )
+        .map_err(db_err)?;
+
+        tx.execute(
+            "DELETE FROM device_interfaces WHERE device_id = ?1",
+            params![result.device.device_id],
+        )
+        .map_err(db_err)?;
+
+        for iface in &result.interfaces {
+            tx.execute(
+                "INSERT INTO device_interfaces (
+                    interface_key, device_id, if_index, name, description,
+                    mac_address, speed_bps, admin_status, oper_status,
+                    in_octets, out_octets, in_errors, out_errors,
+                    vlan_id, duplex, source, confidence, observed_at_ns
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    iface.interface_key,
+                    iface.device_id,
+                    i64::from(iface.if_index),
+                    iface.name,
+                    iface.description,
+                    iface.mac_address,
+                    iface.speed_bps.map(u64_to_i64).transpose()?,
+                    iface.admin_status,
+                    iface.oper_status,
+                    iface.in_octets.map(u64_to_i64).transpose()?,
+                    iface.out_octets.map(u64_to_i64).transpose()?,
+                    iface.in_errors.map(u64_to_i64).transpose()?,
+                    iface.out_errors.map(u64_to_i64).transpose()?,
+                    iface.vlan_id.map(i64::from),
+                    iface.duplex,
+                    iface.source,
+                    confidence_to_str(iface.confidence),
+                    iface.observed_at_ns,
+                ],
+            )
+            .map_err(db_err)?;
+        }
+
+        tx.execute(
+            "DELETE FROM l2_discoveries WHERE session_id = ?1",
+            params![format!("snmp:{}", result.device.ips.first().map(String::as_str).unwrap_or(""))],
+        )
+        .map_err(db_err)?;
+        for ev in &result.lldp_neighbors {
+            insert_l2_discovery_conn(&tx, ev)?;
+        }
+
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists persisted SNMP-polled device snapshots retained across topology rebuilds.
+    pub fn list_snmp_devices(&self) -> Result<Vec<Device>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT last_device_json
+                 FROM snmp_targets
+                 WHERE last_device_json IS NOT NULL",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let raw: String = row.get(0)?;
+                serde_json::from_str::<Device>(&raw).map_err(from_sql_other)
+            })
+            .map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Lists all persisted device interfaces or filters by `device_id`.
+    pub fn list_device_interfaces(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<Vec<DeviceInterface>, CoreError> {
+        let conn = self.lock_conn()?;
+        if let Some(did) = device_id {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT interface_key, device_id, if_index, name, description,
+                            mac_address, speed_bps, admin_status, oper_status,
+                            in_octets, out_octets, in_errors, out_errors,
+                            vlan_id, duplex, source, confidence, observed_at_ns
+                     FROM device_interfaces
+                     WHERE device_id = ?1
+                     ORDER BY if_index ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![did], row_to_device_interface)
+                .map_err(db_err)?;
+            collect_rows(rows)
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT interface_key, device_id, if_index, name, description,
+                            mac_address, speed_bps, admin_status, oper_status,
+                            in_octets, out_octets, in_errors, out_errors,
+                            vlan_id, duplex, source, confidence, observed_at_ns
+                     FROM device_interfaces
+                     ORDER BY device_id ASC, if_index ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], row_to_device_interface)
+                .map_err(db_err)?;
+            collect_rows(rows)
+        }
+    }
+
+    /// Replaces local CMDB / asset inventory rows atomically.
+    pub fn replace_inventory_assets(&self, assets: &[InventoryAsset]) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute("DELETE FROM inventory_assets", [])
+            .map_err(db_err)?;
+
+        for asset in assets {
+            tx.execute(
+                "INSERT INTO inventory_assets (
+                    asset_id, hostname, ip_address, mac_address, device_type,
+                    vendor, model, serial_number, site, rack, owner, notes, imported_at_ns
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    asset.asset_id,
+                    asset.hostname,
+                    asset.ip_address,
+                    asset.mac_address,
+                    asset.device_type.map(device_type_to_str),
+                    asset.vendor,
+                    asset.model,
+                    asset.serial_number,
+                    asset.site,
+                    asset.rack,
+                    asset.owner,
+                    asset.notes,
+                    asset.imported_at_ns,
+                ],
+            )
+            .map_err(db_err)?;
+        }
+
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists persisted CMDB / asset inventory records.
+    pub fn list_inventory_assets(&self) -> Result<Vec<InventoryAsset>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT asset_id, hostname, ip_address, mac_address, device_type,
+                        vendor, model, serial_number, site, rack, owner, notes, imported_at_ns
+                 FROM inventory_assets
+                 ORDER BY rowid ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_inventory_asset).map_err(db_err)?;
         collect_rows(rows)
     }
 
@@ -1095,7 +1404,10 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         tx.execute_batch(
-            "DELETE FROM links;
+            "DELETE FROM l2_discoveries;
+             DELETE FROM device_interfaces;
+             UPDATE snmp_targets SET last_device_json = NULL, last_status = NULL;
+             DELETE FROM links;
              DELETE FROM devices;
              DELETE FROM geo_cache;
              DELETE FROM route_hops;
@@ -1568,6 +1880,98 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), CoreError> {
         .map_err(db_err)?;
     }
 
+    if schema_version < 3 {
+        conn.execute_batch(
+            "ALTER TABLE devices ADD COLUMN serial_number TEXT;
+             ALTER TABLE devices ADD COLUMN firmware TEXT;
+             ALTER TABLE devices ADD COLUMN site TEXT;
+             ALTER TABLE devices ADD COLUMN rack TEXT;
+             ALTER TABLE devices ADD COLUMN uptime_seconds INTEGER;
+
+             ALTER TABLE links ADD COLUMN src_port TEXT;
+             ALTER TABLE links ADD COLUMN dst_port TEXT;
+             ALTER TABLE links ADD COLUMN vlan_id INTEGER;
+             ALTER TABLE links ADD COLUMN speed_bps INTEGER;
+
+             CREATE TABLE IF NOT EXISTS l2_discoveries (
+                 event_id TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 packet_id TEXT NOT NULL,
+                 interface_name TEXT NOT NULL,
+                 protocol TEXT NOT NULL,
+                 src_mac TEXT NOT NULL,
+                 chassis_id TEXT,
+                 system_name TEXT,
+                 system_description TEXT,
+                 port_id TEXT,
+                 port_description TEXT,
+                 management_ip TEXT,
+                 native_vlan INTEGER,
+                 capabilities_json TEXT NOT NULL,
+                 observed_at_ns INTEGER NOT NULL,
+                 confidence TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS device_interfaces (
+                 interface_key TEXT PRIMARY KEY,
+                 device_id TEXT NOT NULL,
+                 if_index INTEGER NOT NULL,
+                 name TEXT NOT NULL,
+                 description TEXT,
+                 mac_address TEXT,
+                 speed_bps INTEGER,
+                 admin_status TEXT NOT NULL,
+                 oper_status TEXT NOT NULL,
+                 in_octets INTEGER,
+                 out_octets INTEGER,
+                 in_errors INTEGER,
+                 out_errors INTEGER,
+                 vlan_id INTEGER,
+                 duplex TEXT,
+                 source TEXT NOT NULL,
+                 confidence TEXT NOT NULL,
+                 observed_at_ns INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS snmp_targets (
+                 target_id TEXT PRIMARY KEY,
+                 host TEXT NOT NULL,
+                 port INTEGER NOT NULL,
+                 community TEXT NOT NULL,
+                 label TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 timeout_ms INTEGER NOT NULL,
+                 last_polled_ns INTEGER,
+                 last_status TEXT,
+                 last_device_json TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS inventory_assets (
+                 asset_id TEXT PRIMARY KEY,
+                 hostname TEXT,
+                 ip_address TEXT,
+                 mac_address TEXT,
+                 device_type TEXT,
+                 vendor TEXT,
+                 model TEXT,
+                 serial_number TEXT,
+                 site TEXT,
+                 rack TEXT,
+                 owner TEXT,
+                 notes TEXT,
+                 imported_at_ns INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_l2_session_ts ON l2_discoveries(session_id, observed_at_ns DESC);
+             CREATE INDEX IF NOT EXISTS idx_l2_mac ON l2_discoveries(src_mac);
+             CREATE INDEX IF NOT EXISTS idx_dev_ifaces_dev ON device_interfaces(device_id, if_index);
+             CREATE INDEX IF NOT EXISTS idx_dev_ifaces_mac ON device_interfaces(mac_address);
+
+             PRAGMA user_version = 3;",
+        )
+        .map_err(db_err)?;
+    }
+
     Ok(())
 }
 
@@ -1933,6 +2337,10 @@ fn flush_batch_conn(
                         confidence_to_str(http.confidence),
                     ])
                     .map_err(db_err)?;
+            }
+
+            if let Some(l2) = &out.l2_discovery {
+                insert_l2_discovery_conn(conn, l2)?;
             }
         }
     }
@@ -2629,6 +3037,7 @@ fn row_to_device(row: &Row<'_>) -> rusqlite::Result<Device> {
     let asn_opt: Option<i64> = row.get(8)?;
     let conf_s: String = row.get(12)?;
     let notes_json: String = row.get(15)?;
+    let uptime_opt: Option<i64> = row.get(20)?;
     Ok(Device {
         device_id: row.get(0)?,
         device_type: parse_device_type(&dtype_s)?,
@@ -2646,7 +3055,11 @@ fn row_to_device(row: &Row<'_>) -> rusqlite::Result<Device> {
         first_seen_ns: row.get(13)?,
         last_seen_ns: row.get(14)?,
         missing_notes: serde_json::from_str(&notes_json).map_err(from_sql_other)?,
-        ..Default::default()
+        serial_number: row.get(16)?,
+        firmware: row.get(17)?,
+        site: row.get(18)?,
+        rack: row.get(19)?,
+        uptime_seconds: uptime_opt.and_then(|v| u64::try_from(v).ok()),
     })
 }
 
@@ -2655,6 +3068,8 @@ fn row_to_link(row: &Row<'_>) -> rusqlite::Result<LinkRecord> {
     let status_s: String = row.get(5)?;
     let est_i: i64 = row.get(7)?;
     let conf_s: String = row.get(9)?;
+    let vlan_opt: Option<i64> = row.get(13)?;
+    let speed_opt: Option<i64> = row.get(14)?;
     Ok(LinkRecord {
         link_id: row.get(0)?,
         layer: parse_topology_layer(&layer_s)?,
@@ -2667,8 +3082,157 @@ fn row_to_link(row: &Row<'_>) -> rusqlite::Result<LinkRecord> {
         cable_name: row.get(8)?,
         confidence: parse_confidence(&conf_s)?,
         source: row.get(10)?,
-        ..Default::default()
+        src_port: row.get(11)?,
+        dst_port: row.get(12)?,
+        vlan_id: vlan_opt.and_then(|v| u16::try_from(v).ok()),
+        speed_bps: speed_opt.and_then(|v| u64::try_from(v).ok()),
     })
+}
+
+fn insert_l2_discovery_conn(conn: &Connection, ev: &L2DiscoveryEvent) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO l2_discoveries (
+            event_id, session_id, packet_id, interface_name, protocol,
+            src_mac, chassis_id, system_name, system_description,
+            port_id, port_description, management_ip, native_vlan,
+            capabilities_json, observed_at_ns, confidence
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT(event_id) DO NOTHING",
+        params![
+            ev.event_id,
+            ev.session_id,
+            ev.packet_id,
+            ev.interface_name,
+            l2_proto_to_str(ev.protocol),
+            ev.src_mac,
+            ev.chassis_id,
+            ev.system_name,
+            ev.system_description,
+            ev.port_id,
+            ev.port_description,
+            ev.management_ip,
+            ev.native_vlan.map(i64::from),
+            serde_json::to_string(&ev.capabilities)?,
+            ev.observed_at_ns,
+            confidence_to_str(ev.confidence),
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn row_to_l2_discovery(row: &Row<'_>) -> rusqlite::Result<L2DiscoveryEvent> {
+    let proto_s: String = row.get(4)?;
+    let vlan_opt: Option<i64> = row.get(12)?;
+    let cap_json: String = row.get(13)?;
+    let conf_s: String = row.get(15)?;
+    Ok(L2DiscoveryEvent {
+        event_id: row.get(0)?,
+        session_id: row.get(1)?,
+        packet_id: row.get(2)?,
+        interface_name: row.get(3)?,
+        protocol: parse_l2_proto(&proto_s)?,
+        src_mac: row.get(5)?,
+        chassis_id: row.get(6)?,
+        system_name: row.get(7)?,
+        system_description: row.get(8)?,
+        port_id: row.get(9)?,
+        port_description: row.get(10)?,
+        management_ip: row.get(11)?,
+        native_vlan: vlan_opt.and_then(|v| u16::try_from(v).ok()),
+        capabilities: serde_json::from_str(&cap_json).map_err(from_sql_other)?,
+        observed_at_ns: row.get(14)?,
+        confidence: parse_confidence(&conf_s)?,
+    })
+}
+
+fn row_to_snmp_target(row: &Row<'_>) -> rusqlite::Result<SnmpTargetConfig> {
+    let port_i: i64 = row.get(2)?;
+    let enabled_i: i64 = row.get(5)?;
+    let timeout_i: i64 = row.get(6)?;
+    Ok(SnmpTargetConfig {
+        target_id: row.get(0)?,
+        host: row.get(1)?,
+        port: u16::try_from(port_i).unwrap_or(161),
+        community: row.get(3)?,
+        label: row.get(4)?,
+        enabled: enabled_i != 0,
+        timeout_ms: u32::try_from(timeout_i).unwrap_or(1500),
+        last_polled_ns: row.get(7)?,
+        last_status: row.get(8)?,
+    })
+}
+
+fn row_to_device_interface(row: &Row<'_>) -> rusqlite::Result<DeviceInterface> {
+    let idx_i: i64 = row.get(2)?;
+    let speed_opt: Option<i64> = row.get(6)?;
+    let in_oct_opt: Option<i64> = row.get(9)?;
+    let out_oct_opt: Option<i64> = row.get(10)?;
+    let in_err_opt: Option<i64> = row.get(11)?;
+    let out_err_opt: Option<i64> = row.get(12)?;
+    let vlan_opt: Option<i64> = row.get(13)?;
+    let conf_s: String = row.get(16)?;
+    Ok(DeviceInterface {
+        interface_key: row.get(0)?,
+        device_id: row.get(1)?,
+        if_index: u32::try_from(idx_i).unwrap_or(0),
+        name: row.get(3)?,
+        description: row.get(4)?,
+        mac_address: row.get(5)?,
+        speed_bps: speed_opt.and_then(|v| u64::try_from(v).ok()),
+        admin_status: row.get(7)?,
+        oper_status: row.get(8)?,
+        in_octets: in_oct_opt.and_then(|v| u64::try_from(v).ok()),
+        out_octets: out_oct_opt.and_then(|v| u64::try_from(v).ok()),
+        in_errors: in_err_opt.and_then(|v| u64::try_from(v).ok()),
+        out_errors: out_err_opt.and_then(|v| u64::try_from(v).ok()),
+        vlan_id: vlan_opt.and_then(|v| u16::try_from(v).ok()),
+        duplex: row.get(14)?,
+        source: row.get(15)?,
+        confidence: parse_confidence(&conf_s)?,
+        observed_at_ns: row.get(17)?,
+    })
+}
+
+fn row_to_inventory_asset(row: &Row<'_>) -> rusqlite::Result<InventoryAsset> {
+    let dtype_opt: Option<String> = row.get(4)?;
+    let device_type = match dtype_opt {
+        Some(s) => Some(parse_device_type(&s)?),
+        None => None,
+    };
+    Ok(InventoryAsset {
+        asset_id: row.get(0)?,
+        hostname: row.get(1)?,
+        ip_address: row.get(2)?,
+        mac_address: row.get(3)?,
+        device_type,
+        vendor: row.get(5)?,
+        model: row.get(6)?,
+        serial_number: row.get(7)?,
+        site: row.get(8)?,
+        rack: row.get(9)?,
+        owner: row.get(10)?,
+        notes: row.get(11)?,
+        imported_at_ns: row.get(12)?,
+    })
+}
+
+fn l2_proto_to_str(p: L2DiscoveryProtocol) -> &'static str {
+    match p {
+        L2DiscoveryProtocol::Lldp => "lldp",
+        L2DiscoveryProtocol::Cdp => "cdp",
+    }
+}
+
+fn parse_l2_proto(s: &str) -> rusqlite::Result<L2DiscoveryProtocol> {
+    match s {
+        "lldp" => Ok(L2DiscoveryProtocol::Lldp),
+        "cdp" => Ok(L2DiscoveryProtocol::Cdp),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown l2_protocol: {s}"),
+        ))),
+    }
 }
 
 fn device_type_to_str(dt: DeviceType) -> &'static str {
@@ -3508,7 +4072,7 @@ mod tests {
         {
             let conn = store.lock_conn().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 2);
+            assert!(ver >= 2);
         }
 
         // Stage 1 records must survive migration intact.
@@ -3642,6 +4206,158 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_devices().unwrap(), vec![dev]);
         assert_eq!(store.list_links().unwrap(), vec![link]);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_v3_migration_preserves_v2_data_and_persists_stage3_tables() {
+        let dir = std::env::temp_dir().join(format!("netpath_v3_mig_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("stage2.db");
+
+        // Create an authentic Stage 2 (user_version = 2) database by seeding all Stage 1+2 tables
+        // without any Stage 3 columns/tables.
+        {
+            let store_init = SqliteStore::open(&db_path).unwrap();
+            let conn = store_init.lock_conn().unwrap();
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS l2_discoveries;
+                 DROP TABLE IF EXISTS device_interfaces;
+                 DROP TABLE IF EXISTS snmp_targets;
+                 DROP TABLE IF EXISTS inventory_assets;
+                 DROP TABLE IF EXISTS links;
+                 DROP TABLE IF EXISTS devices;
+                 CREATE TABLE devices (
+                     device_id TEXT PRIMARY KEY, device_type TEXT NOT NULL, name TEXT, vendor TEXT, model TEXT,
+                     mac_addresses_json TEXT NOT NULL, ips_json TEXT NOT NULL, rdns_hostname TEXT, asn INTEGER, as_org TEXT,
+                     country TEXT, discovery_method TEXT NOT NULL, confidence TEXT NOT NULL, first_seen_ns INTEGER NOT NULL,
+                     last_seen_ns INTEGER NOT NULL, missing_notes_json TEXT NOT NULL
+                 );
+                 CREATE TABLE links (
+                     link_id TEXT PRIMARY KEY, layer TEXT NOT NULL, src_device_id TEXT NOT NULL, dst_device_id TEXT NOT NULL,
+                     medium TEXT, status TEXT NOT NULL, rtt_ms REAL, estimated INTEGER NOT NULL DEFAULT 0, cable_name TEXT,
+                     confidence TEXT NOT NULL, source TEXT NOT NULL
+                 );
+                 INSERT INTO capture_sessions VALUES ('s-v2', 'pcap_import', '[]', 'metadata_first', NULL, NULL, NULL, 10, 20);
+                 INSERT INTO devices VALUES ('ip:192.168.1.1', 'gateway', 'gw', NULL, NULL, '[]', '[\"192.168.1.1\"]', NULL, NULL, NULL, NULL, 'iphelper_route', 'exact', 10, 20, '[]');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(&db_path).unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 3);
+        }
+
+        // Stage 1/2 rows survive intact.
+        assert!(store.get_session("s-v2").unwrap().is_some());
+        assert_eq!(store.list_devices().unwrap().len(), 1);
+
+        // Save SNMP target & poll result + CMDB inventory, verify persistence, then test reset_session_data boundary.
+        let target = SnmpTargetConfig {
+            target_id: "snmp-1".to_string(),
+            host: "10.0.0.2".to_string(),
+            port: 161,
+            community: "private_ro".to_string(),
+            label: Some("Core SW".to_string()),
+            enabled: true,
+            timeout_ms: 1000,
+            last_polled_ns: None,
+            last_status: None,
+        };
+        store.save_snmp_target(&target).unwrap();
+        assert_eq!(store.list_snmp_targets().unwrap().len(), 1);
+
+        let poll_res = SnmpPollResult {
+            target_id: "snmp-1".to_string(),
+            device: Device {
+                device_id: "ip:10.0.0.2".to_string(),
+                device_type: DeviceType::Switch,
+                name: Some("core-sw-01".to_string()),
+                ips: vec!["10.0.0.2".to_string()],
+                mac_addresses: vec!["00:11:22:33:44:55".to_string()],
+                firmware: Some("IOS XE 17.9".to_string()),
+                uptime_seconds: Some(86400),
+                discovery_method: "snmpv2c".to_string(),
+                confidence: Confidence::Verified,
+                first_seen_ns: 100,
+                last_seen_ns: 200,
+                ..Default::default()
+            },
+            interfaces: vec![DeviceInterface {
+                interface_key: "ip:10.0.0.2:1".to_string(),
+                device_id: "ip:10.0.0.2".to_string(),
+                if_index: 1,
+                name: "Gi1/0/1".to_string(),
+                description: Some("Uplink".to_string()),
+                mac_address: Some("00:11:22:33:44:55".to_string()),
+                speed_bps: Some(1_000_000_000),
+                admin_status: "up".to_string(),
+                oper_status: "up".to_string(),
+                in_octets: Some(100),
+                out_octets: Some(200),
+                in_errors: Some(0),
+                out_errors: Some(0),
+                vlan_id: Some(10),
+                duplex: Some("full".to_string()),
+                source: "snmpv2c".to_string(),
+                confidence: Confidence::Verified,
+                observed_at_ns: 200,
+            }],
+            lldp_neighbors: vec![L2DiscoveryEvent {
+                event_id: "l2-ev-1".to_string(),
+                session_id: "snmp:10.0.0.2".to_string(),
+                packet_id: String::new(),
+                interface_name: "10.0.0.2".to_string(),
+                protocol: L2DiscoveryProtocol::Lldp,
+                src_mac: "00:11:22:33:44:55".to_string(),
+                chassis_id: Some("00:11:22:33:44:99".to_string()),
+                system_name: Some("access-ap-01".to_string()),
+                system_description: None,
+                port_id: Some("eth0".to_string()),
+                port_description: None,
+                management_ip: Some("10.0.0.15".to_string()),
+                native_vlan: Some(10),
+                capabilities: vec!["WLAN Access Point".to_string()],
+                observed_at_ns: 200,
+                confidence: Confidence::Verified,
+            }],
+            polled_at_ns: 200,
+        };
+        store.record_snmp_poll_result(&poll_res).unwrap();
+        assert_eq!(store.list_device_interfaces(Some("ip:10.0.0.2")).unwrap().len(), 1);
+        assert_eq!(store.list_l2_discoveries(None).unwrap().len(), 1);
+        assert_eq!(store.list_snmp_devices().unwrap().len(), 1);
+
+        let asset = InventoryAsset {
+            asset_id: "a-1".to_string(),
+            hostname: Some("core-sw-01".to_string()),
+            ip_address: Some("10.0.0.2".to_string()),
+            mac_address: Some("00:11:22:33:44:55".to_string()),
+            device_type: Some(DeviceType::Switch),
+            vendor: Some("Cisco".to_string()),
+            model: Some("C9300".to_string()),
+            serial_number: Some("SN99".to_string()),
+            site: Some("HQ".to_string()),
+            rack: Some("R2".to_string()),
+            owner: Some("Ops".to_string()),
+            notes: None,
+            imported_at_ns: 300,
+        };
+        store.replace_inventory_assets(std::slice::from_ref(&asset)).unwrap();
+        assert_eq!(store.list_inventory_assets().unwrap(), vec![asset]);
+
+        // Review Focus: reset_session_data clears l2_discoveries & device_interfaces while preserving snmp_targets & inventory_assets.
+        store.reset_session_data().unwrap();
+        assert!(store.list_l2_discoveries(None).unwrap().is_empty());
+        assert!(store.list_device_interfaces(None).unwrap().is_empty());
+        assert_eq!(store.list_snmp_targets().unwrap().len(), 1);
+        assert_eq!(store.list_inventory_assets().unwrap().len(), 1);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

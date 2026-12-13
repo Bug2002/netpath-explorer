@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use netpath_core::{
     AdapterCaptureConfig, AdapterInfo, AppSettings, AuditLogEntry, CaptureSession, CoreError,
-    FlowEvidence, FlowFilter, FlowRecord, GeoRecord, LanDiscoverySnapshot, PacketFilter,
-    PacketRecord, RouteTrace, SocketSnapshot, SubmarineCable, TopologyGraph,
+    DeviceInterface, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, InventoryAsset,
+    L2DiscoveryEvent, LanDiscoverySnapshot, PacketFilter, PacketRecord, RouteTrace,
+    SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SubmarineCable, TopologyGraph,
 };
 use tauri::{AppHandle, State};
 
@@ -226,4 +227,73 @@ pub async fn get_submarine_cables(
     state: State<'_, AppState>,
 ) -> Result<Vec<SubmarineCable>, String> {
     Ok(state.get_submarine_cables())
+}
+
+#[tauri::command]
+pub async fn list_l2_discoveries(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<Vec<L2DiscoveryEvent>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_l2_discoveries(session_id.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn save_snmp_target(
+    state: State<'_, AppState>,
+    target: SnmpTargetConfig,
+) -> Result<SnmpTargetConfig, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.save_snmp_target(target)).await
+}
+
+#[tauri::command]
+pub async fn list_snmp_targets(
+    state: State<'_, AppState>,
+) -> Result<Vec<SnmpTargetConfig>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_snmp_targets()).await
+}
+
+#[tauri::command]
+pub async fn delete_snmp_target(
+    state: State<'_, AppState>,
+    target_id: String,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.delete_snmp_target(&target_id)).await
+}
+
+#[tauri::command]
+pub async fn poll_snmp_target(
+    state: State<'_, AppState>,
+    target_id: String,
+) -> Result<SnmpPollResult, String> {
+    state.poll_snmp_target(target_id).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn import_inventory_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<InventoryAsset>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.import_inventory_file(&PathBuf::from(path))).await
+}
+
+#[tauri::command]
+pub async fn list_inventory_assets(
+    state: State<'_, AppState>,
+) -> Result<Vec<InventoryAsset>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_inventory_assets()).await
+}
+
+#[tauri::command]
+pub async fn list_device_interfaces(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<Vec<DeviceInterface>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_device_interfaces(&device_id)).await
 }

@@ -14,17 +14,18 @@ use netpath_core::{
     build_topology_graph, capture_dir_stats, detect_tshark_path, detect_trace_divergence,
     discover_lan_state, dissect_frame, enrich_online_rdap_ripestat, import_pcap_file,
     inspect_packet_with_tshark_with_override, is_public_routable, list_local_ips_and_macs,
-    poll_interface_counters, poll_sockets_and_processes, query_ripe_atlas_for_target,
-    read_packet_bytes, sanitize_frame_for_disk, server_perform_handshake,
-    strip_windows_verbatim_prefix, submarine_cables, traceroute_target, write_frame,
-    zeroize_string, AdapterCaptureConfig, AdapterCaptureStats, AdapterInfo, AppSettings,
-    ArpConflictTracker, AuditLogEntry, CaptureMode, CaptureSession, Confidence, CoreError,
-    DecodedLayers, EnrichmentEngine, FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord,
-    GeoRecord, InterfaceThroughput, LanDiscoverySnapshot, LayerField, LinkType, PacketFilter,
+    parse_inventory_file, poll_interface_counters, poll_snmp_target as core_poll_snmp_target,
+    poll_sockets_and_processes, query_ripe_atlas_for_target, read_packet_bytes,
+    sanitize_frame_for_disk, server_perform_handshake, strip_windows_verbatim_prefix,
+    submarine_cables, traceroute_target, write_frame, zeroize_string, AdapterCaptureConfig,
+    AdapterCaptureStats, AdapterInfo, AppSettings, ArpConflictTracker, AuditLogEntry, CaptureMode,
+    CaptureSession, Confidence, CoreError, DecodedLayers, DeviceInterface, EnrichmentEngine,
+    FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, InterfaceThroughput,
+    InventoryAsset, L2DiscoveryEvent, LanDiscoverySnapshot, LayerField, LinkType, PacketFilter,
     PacketReadResult, PacketRecord, PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord,
-    ProcessTalker, ProtocolLayer, RemoteTalker, RouteTrace, SensorHealth, SocketSnapshot,
-    SqliteStore, SubmarineCable, SysmonEventKind, ThroughputBucket, TopologyBuildInput,
-    TopologyGraph, TracerouteConfig,
+    ProcessTalker, ProtocolLayer, RemoteTalker, RouteTrace, SensorHealth, SnmpPollResult,
+    SnmpTargetConfig, SocketSnapshot, SqliteStore, SubmarineCable, SysmonEventKind,
+    ThroughputBucket, TopologyBuildInput, TopologyGraph, TracerouteConfig,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -1939,6 +1940,10 @@ impl AppState {
             .into_iter()
             .map(|g| (g.ip.clone(), g))
             .collect();
+        let l2_discoveries = self.inner.store.list_l2_discoveries(session_id)?;
+        let snmp_devices = self.inner.store.list_snmp_devices()?;
+        let device_interfaces = self.inner.store.list_device_interfaces(None)?;
+        let inventory_assets = self.inner.store.list_inventory_assets()?;
         let arp_conflicts = self.inner.store.list_arp_conflicts(Some(50))?;
         let hostname = std::env::var("COMPUTERNAME").ok();
 
@@ -1949,6 +1954,10 @@ impl AppState {
             flows: &flows,
             geo_by_ip: &geo_by_ip,
             arp_conflicts: &arp_conflicts,
+            l2_discoveries: &l2_discoveries,
+            snmp_devices: &snmp_devices,
+            device_interfaces: &device_interfaces,
+            inventory_assets: &inventory_assets,
             hostname: hostname.as_deref(),
         });
         self.inner
@@ -2009,6 +2018,156 @@ impl AppState {
     /// Returns embedded estimated submarine cable paths for map/UI overlays.
     pub fn get_submarine_cables(&self) -> Vec<SubmarineCable> {
         submarine_cables().to_vec()
+    }
+
+    /// Lists passive LLDP/CDP discovery events optionally filtered by `session_id`.
+    pub fn list_l2_discoveries(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<L2DiscoveryEvent>, CoreError> {
+        self.inner.store.list_l2_discoveries(session_id)
+    }
+
+    /// Saves or updates an explicit SNMPv2c target (masking credentials in audit logs).
+    pub fn save_snmp_target(
+        &self,
+        mut target: SnmpTargetConfig,
+    ) -> Result<SnmpTargetConfig, CoreError> {
+        target.host = target.host.trim().to_string();
+        if target.host.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "SNMP target host cannot be empty".to_string(),
+            ));
+        }
+        if target.port == 0 {
+            return Err(CoreError::InvalidConfig(
+                "SNMP UDP port must be between 1 and 65535".to_string(),
+            ));
+        }
+        if target.community.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "SNMP community string cannot be empty".to_string(),
+            ));
+        }
+        if target.target_id.trim().is_empty() {
+            target.target_id = Uuid::new_v4().to_string();
+        }
+        target.timeout_ms = target.timeout_ms.clamp(100, 10_000);
+
+        self.inner.store.save_snmp_target(&target)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "snmp_target_saved".to_string(),
+            details_json: serde_json::json!({
+                "target_id": target.target_id,
+                "host": target.host,
+                "port": target.port,
+                "label": target.label,
+                "enabled": target.enabled,
+                "community_masked": "***",
+            }),
+        })?;
+
+        Ok(target)
+    }
+
+    /// Lists all configured SNMPv2c targets.
+    pub fn list_snmp_targets(&self) -> Result<Vec<SnmpTargetConfig>, CoreError> {
+        self.inner.store.list_snmp_targets()
+    }
+
+    /// Deletes an SNMPv2c target by ID.
+    pub fn delete_snmp_target(&self, target_id: &str) -> Result<(), CoreError> {
+        self.inner.store.delete_snmp_target(target_id)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "snmp_target_deleted".to_string(),
+            details_json: serde_json::json!({
+                "target_id": target_id,
+            }),
+        })?;
+        Ok(())
+    }
+
+    /// Polls an explicitly configured SNMPv2c target and records device interfaces and status.
+    pub async fn poll_snmp_target(&self, target_id: String) -> Result<SnmpPollResult, CoreError> {
+        let _permit = self
+            .inner
+            .active_probe_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| CoreError::Platform(format!("Probe concurrency semaphore closed: {e}")))?;
+
+        let target = self
+            .inner
+            .store
+            .get_snmp_target(&target_id)?
+            .ok_or_else(|| {
+                CoreError::InvalidConfig(format!("Unknown SNMP target '{target_id}'"))
+            })?;
+        if !target.enabled {
+            return Err(CoreError::InvalidConfig(format!(
+                "SNMP target '{}' is currently disabled",
+                target.host
+            )));
+        }
+
+        let store = self.inner.store.clone();
+        let os_user = self.inner.os_user.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = core_poll_snmp_target(&target)?;
+            store.record_snmp_poll_result(&res)?;
+            store.append_audit(&AuditLogEntry {
+                audit_id: Uuid::new_v4().to_string(),
+                timestamp_ns: now_ns(),
+                os_user,
+                action: "snmp_poll".to_string(),
+                details_json: serde_json::json!({
+                    "target_id": res.target_id,
+                    "host": target.host,
+                    "port": target.port,
+                    "device_name": res.device.name,
+                    "interfaces_polled": res.interfaces.len(),
+                    "lldp_neighbors": res.lldp_neighbors.len(),
+                    "community_masked": "***",
+                }),
+            })?;
+            Ok(res)
+        })
+        .await
+        .map_err(|e| CoreError::Platform(format!("SNMP poll worker failed: {e}")))?
+    }
+
+    /// Imports a local CSV or JSON asset inventory manifest.
+    pub fn import_inventory_file(&self, path: &Path) -> Result<Vec<InventoryAsset>, CoreError> {
+        let assets = parse_inventory_file(path)?;
+        self.inner.store.replace_inventory_assets(&assets)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "inventory_import".to_string(),
+            details_json: serde_json::json!({
+                "path": path.to_string_lossy(),
+                "asset_count": assets.len(),
+            }),
+        })?;
+        Ok(assets)
+    }
+
+    /// Lists persisted CMDB / asset inventory records.
+    pub fn list_inventory_assets(&self) -> Result<Vec<InventoryAsset>, CoreError> {
+        self.inner.store.list_inventory_assets()
+    }
+
+    /// Lists polled `IF-MIB` interfaces for `device_id`.
+    pub fn list_device_interfaces(&self, device_id: &str) -> Result<Vec<DeviceInterface>, CoreError> {
+        self.inner.store.list_device_interfaces(Some(device_id))
     }
 }
 
@@ -3279,5 +3438,173 @@ mod tests {
 
         let audits = state.list_audit_logs(None).expect("list audit logs");
         assert!(audits.iter().any(|a| a.action == "trace_route"));
+    }
+
+    #[tokio::test]
+    async fn stage3_pcap_lldp_loopback_snmp_masking_and_cmdb_import() {
+        use std::net::UdpSocket;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = TempDirGuard::new("netpath_tauri_stage3");
+        let state = AppState::new_in_temp_dir(tmp.path()).expect("init AppState");
+
+        // 1. Import raw classic PCAP containing a real Ethernet LLDP frame (0x88cc)
+        let lldp_frame = [
+            0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e, // LLDP multicast dst
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, // Switch src MAC
+            0x88, 0xcc, // EtherType LLDP
+            0x02, 0x07, 0x04, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, // Chassis ID MAC (1 + 6 = 7 bytes)
+            0x04, 0x06, 0x05, b'G', b'i', b'1', b'/', b'1', // Port ID Gi1/1 (1 + 5 = 6 bytes)
+            0x06, 0x02, 0x00, 0x78, // TTL 120
+            0x0a, 0x09, b'l', b'a', b'b', b'-', b's', b'w', b'-', b'0', b'1', // System Name
+            0x0e, 0x04, 0x00, 0x04, 0x00, 0x04, // Capabilities: Bridge
+            0x10, 0x0c, 0x05, 0x01, 127, 0, 0, 1, 0x02, 0, 0, 0, 1, 0x00, // Mgmt IP 127.0.0.1
+            0x00, 0x00, // End
+        ];
+        let mut pcap_bytes = Vec::new();
+        pcap_bytes.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        pcap_bytes.extend_from_slice(&2u16.to_le_bytes());
+        pcap_bytes.extend_from_slice(&4u16.to_le_bytes());
+        pcap_bytes.extend_from_slice(&0i32.to_le_bytes());
+        pcap_bytes.extend_from_slice(&0u32.to_le_bytes());
+        pcap_bytes.extend_from_slice(&65535u32.to_le_bytes());
+        pcap_bytes.extend_from_slice(&1u32.to_le_bytes()); // LINKTYPE_ETHERNET
+        pcap_bytes.extend_from_slice(&1700000000u32.to_le_bytes());
+        pcap_bytes.extend_from_slice(&0u32.to_le_bytes());
+        pcap_bytes.extend_from_slice(&(lldp_frame.len() as u32).to_le_bytes());
+        pcap_bytes.extend_from_slice(&(lldp_frame.len() as u32).to_le_bytes());
+        pcap_bytes.extend_from_slice(&lldp_frame);
+
+        let pcap_path = tmp.path().join("lldp_sample.pcap");
+        fs::write(&pcap_path, &pcap_bytes).unwrap();
+        let sess = state.import_pcap(&pcap_path).expect("import LLDP pcap");
+        let l2_list = state
+            .list_l2_discoveries(Some(&sess.session_id))
+            .expect("list L2 discoveries");
+        assert_eq!(l2_list.len(), 1);
+        assert_eq!(l2_list[0].system_name.as_deref(), Some("lab-sw-01"));
+
+        // 2. Save SNMP target with secret community & verify loopback poll + masked audit logs
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
+        let snmp_port = sock.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let agent = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                // Echo minimal valid SNMPv2c Response matching incoming request-id & EndOfMibView on GetNext.
+                if let Some((rid_off, pdu_tag_off)) = find_req_offsets(&buf[..n]) {
+                    let is_get = buf[pdu_tag_off] == 0xa0;
+                    let rid_bytes = &buf[rid_off..];
+                    let rid_len = rid_bytes[1] as usize;
+                    let req_id_slice = &rid_bytes[..2 + rid_len];
+                    let comm_len = buf[6] as usize;
+                    let comm_tlv = &buf[5..7 + comm_len];
+                    // Pick OID inside varbind
+                    let oid_pos = pdu_tag_off + 2 + 2 + rid_len + 6 + 4;
+                    let oid_len = buf[oid_pos + 1] as usize;
+                    let oid_tlv = &buf[oid_pos..oid_pos + 2 + oid_len];
+                    let val_tlv: &[u8] = if is_get {
+                        &[0x04, 0x09, b'l', b'a', b'b', b'-', b's', b'w', b'-', b'0', b'1']
+                    } else {
+                        &[0x82, 0x00] // EndOfMibView
+                    };
+                    let mut vb = Vec::new();
+                    vb.extend_from_slice(oid_tlv);
+                    vb.extend_from_slice(val_tlv);
+                    let mut vb_wrap = vec![0x30, vb.len() as u8];
+                    vb_wrap.extend(vb);
+                    let mut vbl = vec![0x30, vb_wrap.len() as u8];
+                    vbl.extend(vb_wrap);
+                    let mut pdu = Vec::new();
+                    pdu.extend_from_slice(req_id_slice);
+                    pdu.extend_from_slice(&[0x02, 0x01, 0x00, 0x02, 0x01, 0x00]);
+                    pdu.extend(vbl);
+                    let mut pdu_wrap = vec![0xa2, pdu.len() as u8];
+                    pdu_wrap.extend(pdu);
+                    let mut msg = vec![0x02, 0x01, 0x01];
+                    msg.extend_from_slice(comm_tlv);
+                    msg.extend(pdu_wrap);
+                    let mut out = vec![0x30, msg.len() as u8];
+                    out.extend(msg);
+                    let _ = sock.send_to(&out, peer);
+                }
+            }
+        });
+
+        let secret_comm = "top_secret_v2c_phrase";
+        let saved = state
+            .save_snmp_target(SnmpTargetConfig {
+                target_id: String::new(),
+                host: "127.0.0.1".to_string(),
+                port: snmp_port,
+                community: secret_comm.to_string(),
+                label: Some("Lab Switch".to_string()),
+                enabled: true,
+                timeout_ms: 800,
+                last_polled_ns: None,
+                last_status: None,
+            })
+            .expect("save SNMP target");
+        assert!(!saved.target_id.is_empty());
+
+        let poll_res = state
+            .poll_snmp_target(saved.target_id.clone())
+            .await
+            .expect("SNMP poll succeeds against loopback agent");
+        stop.store(true, Ordering::Release);
+        let _ = agent.join();
+        assert_eq!(poll_res.device.name.as_deref(), Some("lab-sw-01"));
+
+        // 3. Import CMDB CSV inventory & check merged Topology + secret audit hygiene
+        let csv_path = tmp.path().join("cmdb.csv");
+        fs::write(
+            &csv_path,
+            "hostname,ip,mac,type,vendor,model,serial,site,rack\n\
+             lab-sw-01,127.0.0.1,00:11:22:33:44:55,switch,Cisco,C9300,SN-LAB-1,HQ,R9\n",
+        )
+        .unwrap();
+        let imported = state
+            .import_inventory_file(&csv_path)
+            .expect("import CMDB CSV");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(state.list_inventory_assets().unwrap().len(), 1);
+
+        let topo = state.get_topology(Some(&sess.session_id)).expect("get Stage 3 topology");
+        let sw = topo
+            .devices
+            .iter()
+            .find(|d| d.name.as_deref() == Some("lab-sw-01"))
+            .expect("merged switch node present");
+        assert_eq!(sw.serial_number.as_deref(), Some("SN-LAB-1"));
+
+        let audits = state.list_audit_logs(None).expect("audit logs");
+        for a in &audits {
+            assert!(
+                !a.details_json.to_string().contains(secret_comm),
+                "SNMP community leaked into audit log: {:?}",
+                a
+            );
+        }
+        assert!(audits.iter().any(|a| a.action == "snmp_target_saved"));
+        assert!(audits.iter().any(|a| a.action == "snmp_poll"));
+        assert!(audits.iter().any(|a| a.action == "inventory_import"));
+    }
+
+    fn find_req_offsets(pkt: &[u8]) -> Option<(usize, usize)> {
+        if pkt.len() < 16 || pkt[0] != 0x30 || pkt[5] != 0x04 {
+            return None;
+        }
+        let comm_len = pkt[6] as usize;
+        let pdu_off = 7 + comm_len;
+        if pdu_off + 2 >= pkt.len() {
+            return None;
+        }
+        let rid_off = pdu_off + 2;
+        Some((rid_off, pdu_off))
     }
 }

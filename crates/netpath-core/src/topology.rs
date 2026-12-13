@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::catalogs::lookup_oui_vendor;
 use crate::enrichment::is_public_routable;
 use crate::model::{
-    AdapterInfo, ArpConflict, Confidence, Device, DeviceType, FlowRecord, GeoRecord,
-    LanDiscoverySnapshot, LinkRecord, LinkStatus, RouteTrace, TopologyGraph, TopologyLayer,
+    normalize_mac_address, AdapterInfo, ArpConflict, Confidence, Device, DeviceInterface,
+    DeviceType, FlowRecord, GeoRecord, InventoryAsset, L2DiscoveryEvent, LanDiscoverySnapshot,
+    LinkRecord, LinkStatus, RouteTrace, TopologyGraph, TopologyLayer,
 };
 
 const MAX_SERVICE_EDGES: usize = 24;
@@ -22,6 +23,10 @@ pub struct TopologyBuildInput<'a> {
     pub flows: &'a [FlowRecord],
     pub geo_by_ip: &'a HashMap<String, GeoRecord>,
     pub arp_conflicts: &'a [ArpConflict],
+    pub l2_discoveries: &'a [L2DiscoveryEvent],
+    pub snmp_devices: &'a [Device],
+    pub device_interfaces: &'a [DeviceInterface],
+    pub inventory_assets: &'a [InventoryAsset],
     pub hostname: Option<&'a str>,
 }
 
@@ -402,6 +407,212 @@ pub fn build_topology_graph(input: &TopologyBuildInput<'_>) -> TopologyGraph {
         );
     }
 
+    // Reconcile SNMP-polled managed devices (switches, routers, APs, firewalls).
+    for sdev in input.snmp_devices {
+        let dev_id = find_matching_device_id(&devices, &device_order, &sdev.ips, &sdev.mac_addresses, sdev.name.as_deref())
+            .unwrap_or_else(|| {
+                if let Some(ip) = sdev.ips.first() {
+                    format!("ip:{ip}")
+                } else {
+                    sdev.device_id.clone()
+                }
+            });
+        let dev = upsert_device(&mut devices, &mut device_order, dev_id.clone(), || {
+            let mut created = sdev.clone();
+            created.device_id = dev_id.clone();
+            created
+        });
+        dev.device_type = merge_device_role(dev.device_type, sdev.device_type);
+        if dev.name.is_none() {
+            dev.name = sdev.name.clone();
+        }
+        if dev.firmware.is_none() {
+            dev.firmware = sdev.firmware.clone();
+        }
+        if dev.uptime_seconds.is_none() {
+            dev.uptime_seconds = sdev.uptime_seconds;
+        }
+        for mac in &sdev.mac_addresses {
+            push_unique(&mut dev.mac_addresses, mac.clone());
+        }
+        for ip in &sdev.ips {
+            push_unique(&mut dev.ips, ip.clone());
+        }
+        dev.confidence = merge_confidence(dev.confidence, sdev.confidence);
+        dev.last_seen_ns = dev.last_seen_ns.max(sdev.last_seen_ns);
+    }
+
+    // Reconcile passive LLDP/CDP link-layer neighbor discoveries & physical switch port links.
+    for l2 in input.l2_discoveries {
+        let candidate_macs: Vec<String> = [Some(l2.src_mac.as_str()), l2.chassis_id.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(normalize_mac_address)
+            .collect();
+        let candidate_ips: Vec<String> = l2.management_ip.clone().into_iter().collect();
+
+        let dst_id = find_matching_device_id(
+            &devices,
+            &device_order,
+            &candidate_ips,
+            &candidate_macs,
+            l2.system_name.as_deref(),
+        )
+        .unwrap_or_else(|| {
+            if let Some(ip) = &l2.management_ip {
+                format!("ip:{ip}")
+            } else if let Some(mac) = candidate_macs.first() {
+                format!("l2:{mac}")
+            } else {
+                format!("l2:{}", l2.event_id)
+            }
+        });
+
+        let inferred_role = infer_l2_role(&l2.capabilities);
+        let dev = upsert_device(&mut devices, &mut device_order, dst_id.clone(), || Device {
+            device_id: dst_id.clone(),
+            device_type: inferred_role,
+            name: l2.system_name.clone(),
+            firmware: l2.system_description.clone(),
+            mac_addresses: candidate_macs.clone(),
+            ips: candidate_ips.clone(),
+            discovery_method: format!("{:?}", l2.protocol).to_ascii_lowercase(),
+            confidence: l2.confidence,
+            first_seen_ns: l2.observed_at_ns,
+            last_seen_ns: l2.observed_at_ns,
+            ..Default::default()
+        });
+        dev.device_type = merge_device_role(dev.device_type, inferred_role);
+        if dev.name.is_none() {
+            dev.name = l2.system_name.clone();
+        }
+        if dev.firmware.is_none() {
+            dev.firmware = l2.system_description.clone();
+        }
+        for mac in &candidate_macs {
+            push_unique(&mut dev.mac_addresses, mac.clone());
+        }
+        for ip in &candidate_ips {
+            push_unique(&mut dev.ips, ip.clone());
+        }
+        dev.confidence = merge_confidence(dev.confidence, l2.confidence);
+        dev.last_seen_ns = dev.last_seen_ns.max(l2.observed_at_ns);
+
+        // Look up speed / VLAN from SNMP interface table when available for dst_port.
+        let matched_iface = l2.port_id.as_deref().and_then(|port_name| {
+            input.device_interfaces.iter().find(|iface| {
+                (iface.device_id == dst_id
+                    || candidate_macs.iter().any(|m| iface.mac_address.as_deref() == Some(m.as_str())))
+                    && (iface.name.eq_ignore_ascii_case(port_name)
+                        || iface
+                            .description
+                            .as_deref()
+                            .is_some_and(|d| d.eq_ignore_ascii_case(port_name)))
+            })
+        });
+
+        let src_id = adapter_by_alias
+            .get(&l2.interface_name.to_ascii_lowercase())
+            .cloned()
+            .or_else(|| {
+                find_matching_device_id(
+                    &devices,
+                    &device_order,
+                    std::slice::from_ref(&l2.interface_name),
+                    &[],
+                    Some(&l2.interface_name),
+                )
+            })
+            .unwrap_or_else(|| host_id.clone());
+
+        if src_id != dst_id {
+            upsert_link(
+                &mut links,
+                &mut link_order,
+                LinkRecord {
+                    link_id: format!("phys:l2:{src_id}->{dst_id}:{}", l2.port_id.as_deref().unwrap_or("")),
+                    layer: TopologyLayer::Physical,
+                    src_device_id: src_id,
+                    dst_device_id: dst_id,
+                    src_port: Some(l2.interface_name.clone()),
+                    dst_port: l2.port_id.clone(),
+                    vlan_id: l2.native_vlan.or_else(|| matched_iface.and_then(|i| i.vlan_id)),
+                    speed_bps: matched_iface.and_then(|i| i.speed_bps),
+                    medium: Some(format!("{:?}", l2.protocol).to_ascii_uppercase()),
+                    status: LinkStatus::Up,
+                    rtt_ms: None,
+                    estimated: false,
+                    cable_name: None,
+                    confidence: l2.confidence,
+                    source: format!("{:?}", l2.protocol).to_ascii_lowercase(),
+                },
+            );
+        }
+    }
+
+    // Reconcile local CMDB / asset inventory records cleanly without inventing wire links.
+    for asset in input.inventory_assets {
+        let asset_ips: Vec<String> = asset.ip_address.clone().into_iter().collect();
+        let asset_macs: Vec<String> = asset.mac_address.clone().into_iter().collect();
+        if let Some(existing_id) = find_matching_device_id(
+            &devices,
+            &device_order,
+            &asset_ips,
+            &asset_macs,
+            asset.hostname.as_deref(),
+        ) {
+            if let Some(dev) = devices.get_mut(&existing_id) {
+                if let Some(role) = asset.device_type {
+                    dev.device_type = merge_device_role(dev.device_type, role);
+                }
+                if dev.name.is_none() {
+                    dev.name = asset.hostname.clone();
+                }
+                if dev.vendor.is_none() {
+                    dev.vendor = asset.vendor.clone();
+                }
+                if dev.model.is_none() {
+                    dev.model = asset.model.clone();
+                }
+                if dev.serial_number.is_none() {
+                    dev.serial_number = asset.serial_number.clone();
+                }
+                if dev.site.is_none() {
+                    dev.site = asset.site.clone();
+                }
+                if dev.rack.is_none() {
+                    dev.rack = asset.rack.clone();
+                }
+                for mac in &asset_macs {
+                    push_unique(&mut dev.mac_addresses, mac.clone());
+                }
+                for ip in &asset_ips {
+                    push_unique(&mut dev.ips, ip.clone());
+                }
+            }
+        } else {
+            let cmdb_id = format!("cmdb:{}", asset.asset_id);
+            upsert_device(&mut devices, &mut device_order, cmdb_id.clone(), || Device {
+                device_id: cmdb_id,
+                device_type: asset.device_type.unwrap_or(DeviceType::Unknown),
+                name: asset.hostname.clone(),
+                vendor: asset.vendor.clone(),
+                model: asset.model.clone(),
+                mac_addresses: asset_macs.clone(),
+                ips: asset_ips.clone(),
+                serial_number: asset.serial_number.clone(),
+                site: asset.site.clone(),
+                rack: asset.rack.clone(),
+                discovery_method: "cmdb_import".to_string(),
+                confidence: Confidence::Estimated,
+                first_seen_ns: asset.imported_at_ns,
+                last_seen_ns: asset.imported_at_ns,
+                missing_notes: vec!["Inventory Only (Unobserved on Wire)".to_string()],
+                ..Default::default()
+            });
+        }
+    }
+
     let ordered_devices = device_order
         .into_iter()
         .filter_map(|id| devices.remove(&id))
@@ -555,6 +766,82 @@ fn merge_confidence(a: Confidence, b: Confidence) -> Confidence {
 fn push_unique(list: &mut Vec<String>, value: String) {
     if !list.iter().any(|existing| existing == &value) {
         list.push(value);
+    }
+}
+
+fn find_matching_device_id(
+    devices: &HashMap<String, Device>,
+    order: &[String],
+    ips: &[String],
+    macs: &[String],
+    hostname: Option<&str>,
+) -> Option<String> {
+    let is_network_node =
+        |dev: &Device| !matches!(dev.device_type, DeviceType::LocalHost | DeviceType::Adapter);
+
+    if !macs.is_empty() {
+        for id in order {
+            if let Some(dev) = devices.get(id).filter(|d| is_network_node(d)) {
+                if dev
+                    .mac_addresses
+                    .iter()
+                    .any(|m| macs.iter().any(|cand| cand.eq_ignore_ascii_case(m)))
+                {
+                    return Some(id.clone());
+                }
+            }
+        }
+    }
+    if !ips.is_empty() {
+        for id in order {
+            if let Some(dev) = devices.get(id).filter(|d| is_network_node(d)) {
+                if dev.ips.iter().any(|ip| ips.contains(ip)) {
+                    return Some(id.clone());
+                }
+            }
+        }
+    }
+    if let Some(host) = hostname.map(str::trim).filter(|s| !s.is_empty()) {
+        for id in order {
+            if let Some(dev) = devices.get(id).filter(|d| is_network_node(d)) {
+                if dev
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(host))
+                    || dev
+                        .rdns_hostname
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(host))
+                {
+                    return Some(id.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn infer_l2_role(capabilities: &[String]) -> DeviceType {
+    if capabilities
+        .iter()
+        .any(|c| c.to_ascii_lowercase().contains("access point"))
+    {
+        DeviceType::AccessPoint
+    } else if capabilities
+        .iter()
+        .any(|c| {
+            let l = c.to_ascii_lowercase();
+            l.contains("bridge") || l.contains("switch")
+        })
+    {
+        DeviceType::Switch
+    } else if capabilities
+        .iter()
+        .any(|c| c.to_ascii_lowercase().contains("router"))
+    {
+        DeviceType::Router
+    } else {
+        DeviceType::Switch
     }
 }
 
@@ -730,6 +1017,10 @@ mod tests {
             flows: &flows,
             geo_by_ip: &geo_by_ip,
             arp_conflicts: &[],
+            l2_discoveries: &[],
+            snmp_devices: &[],
+            device_interfaces: &[],
+            inventory_assets: &[],
             hostname: Some("WORKSTATION"),
         });
 
@@ -770,5 +1061,154 @@ mod tests {
             .links
             .iter()
             .any(|l| l.layer == TopologyLayer::Service));
+    }
+
+    #[test]
+    fn topology_merges_lldp_snmp_and_cmdb_without_duplicating_switch() {
+        let adapters = vec![AdapterInfo {
+            id: "eth0".to_string(),
+            name: "Ethernet".to_string(),
+            description: None,
+            link_type: LinkType::Ethernet,
+            raw_link_type: 1,
+            supported: true,
+            is_loopback: false,
+            is_up: true,
+            mac_address: Some("aa:bb:cc:00:00:01".to_string()),
+            ip_addresses: vec!["10.0.0.50".to_string()],
+        }];
+
+        let l2 = vec![L2DiscoveryEvent {
+            event_id: "l2-1".to_string(),
+            session_id: "s-1".to_string(),
+            packet_id: "p-1".to_string(),
+            interface_name: "Ethernet".to_string(),
+            protocol: crate::model::L2DiscoveryProtocol::Lldp,
+            src_mac: "00:11:22:33:44:55".to_string(),
+            chassis_id: Some("00:11:22:33:44:55".to_string()),
+            system_name: Some("core-sw-01".to_string()),
+            system_description: Some("Switch OS".to_string()),
+            port_id: Some("Gi1/0/4".to_string()),
+            port_description: None,
+            management_ip: Some("10.0.0.2".to_string()),
+            native_vlan: Some(10),
+            capabilities: vec!["Bridge".to_string()],
+            observed_at_ns: 100,
+            confidence: Confidence::Verified,
+        }];
+
+        let snmp_devices = vec![Device {
+            device_id: "ip:10.0.0.2".to_string(),
+            device_type: DeviceType::Switch,
+            name: Some("core-sw-01".to_string()),
+            mac_addresses: vec!["00:11:22:33:44:55".to_string()],
+            ips: vec!["10.0.0.2".to_string()],
+            firmware: Some("IOS XE 17.9".to_string()),
+            uptime_seconds: Some(9000),
+            discovery_method: "snmpv2c".to_string(),
+            confidence: Confidence::Verified,
+            first_seen_ns: 100,
+            last_seen_ns: 200,
+            ..Default::default()
+        }];
+
+        let interfaces = vec![DeviceInterface {
+            interface_key: "ip:10.0.0.2:4".to_string(),
+            device_id: "ip:10.0.0.2".to_string(),
+            if_index: 4,
+            name: "Gi1/0/4".to_string(),
+            description: None,
+            mac_address: Some("00:11:22:33:44:55".to_string()),
+            speed_bps: Some(10_000_000_000),
+            admin_status: "up".to_string(),
+            oper_status: "up".to_string(),
+            in_octets: None,
+            out_octets: None,
+            in_errors: None,
+            out_errors: None,
+            vlan_id: Some(10),
+            duplex: Some("full".to_string()),
+            source: "snmpv2c".to_string(),
+            confidence: Confidence::Verified,
+            observed_at_ns: 200,
+        }];
+
+        let assets = vec![
+            InventoryAsset {
+                asset_id: "cmdb-1".to_string(),
+                hostname: Some("core-sw-01".to_string()),
+                ip_address: Some("10.0.0.2".to_string()),
+                mac_address: Some("00:11:22:33:44:55".to_string()),
+                device_type: Some(DeviceType::Switch),
+                vendor: Some("Cisco".to_string()),
+                model: Some("C9300".to_string()),
+                serial_number: Some("SN-123".to_string()),
+                site: Some("HQ".to_string()),
+                rack: Some("R1".to_string()),
+                owner: None,
+                notes: None,
+                imported_at_ns: 300,
+            },
+            InventoryAsset {
+                asset_id: "cmdb-unseen".to_string(),
+                hostname: Some("rack2-backup-sw".to_string()),
+                ip_address: Some("10.0.0.250".to_string()),
+                mac_address: None,
+                device_type: Some(DeviceType::Switch),
+                vendor: Some("Aruba".to_string()),
+                model: Some("2930F".to_string()),
+                serial_number: Some("SN-UNSEEN".to_string()),
+                site: Some("HQ".to_string()),
+                rack: Some("R2".to_string()),
+                owner: None,
+                notes: None,
+                imported_at_ns: 300,
+            },
+        ];
+
+        let geo_by_ip = HashMap::new();
+        let graph = build_topology_graph(&TopologyBuildInput {
+            adapters: &adapters,
+            lan: None,
+            traces: &[],
+            flows: &[],
+            geo_by_ip: &geo_by_ip,
+            arp_conflicts: &[],
+            l2_discoveries: &l2,
+            snmp_devices: &snmp_devices,
+            device_interfaces: &interfaces,
+            inventory_assets: &assets,
+            hostname: Some("HOST"),
+        });
+
+        let switches: Vec<_> = graph
+            .devices
+            .iter()
+            .filter(|d| d.ips.contains(&"10.0.0.2".to_string()))
+            .collect();
+        assert_eq!(switches.len(), 1);
+        assert_eq!(switches[0].serial_number.as_deref(), Some("SN-123"));
+        assert_eq!(switches[0].uptime_seconds, Some(9000));
+
+        let switch_link = graph
+            .links
+            .iter()
+            .find(|l| l.dst_device_id == switches[0].device_id)
+            .expect("expected physical link to core-sw-01");
+        assert_eq!(switch_link.layer, TopologyLayer::Physical);
+        assert_eq!(switch_link.dst_port.as_deref(), Some("Gi1/0/4"));
+        assert_eq!(switch_link.vlan_id, Some(10));
+        assert_eq!(switch_link.speed_bps, Some(10_000_000_000));
+
+        let unseen = graph
+            .devices
+            .iter()
+            .find(|d| d.ips.contains(&"10.0.0.250".to_string()))
+            .expect("unseen CMDB asset should appear");
+        assert_eq!(unseen.confidence, Confidence::Estimated);
+        assert!(unseen
+            .missing_notes
+            .iter()
+            .any(|n| n.contains("Inventory Only")));
     }
 }
