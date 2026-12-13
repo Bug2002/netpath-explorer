@@ -145,7 +145,7 @@ pub fn list_npcap_adapters() -> Result<Vec<AdapterInfo>, CoreError> {
             }
         }
 
-        let is_up = dev.flags.is_up() || meta.is_some_and(|m| m.is_up);
+        let is_up = meta.map_or_else(|| dev.flags.is_up(), |m| m.is_up);
         let mac_address = meta.and_then(|m| m.mac_address.clone());
 
         adapters.push(AdapterInfo {
@@ -210,8 +210,8 @@ impl CaptureSessionWorker {
         &self.started_adapters
     }
 
-    /// Snapshots per-adapter Npcap counters (`ps_recv`, `ps_drop`, `ps_ifdrop`) and returns
-    /// explicit backpressure drop messages if the bounded frame channel dropped any frames.
+    /// Snapshots per-adapter Npcap counters (`ps_recv`, `ps_drop`, `ps_ifdrop`, `channel_dropped`)
+    /// and returns explicit backpressure drop messages if the bounded frame channel dropped any frames.
     pub fn snapshot_stats(&self) -> (Vec<AdapterCaptureStats>, Vec<String>) {
         let mut stats = Vec::with_capacity(self.adapter_states.len());
         let mut backpressure_notices = Vec::new();
@@ -248,6 +248,7 @@ impl CaptureSessionWorker {
                 packets_received: state.ps_recv.load(Ordering::Relaxed),
                 packets_dropped: state.ps_drop.load(Ordering::Relaxed),
                 if_dropped: state.ps_ifdrop.load(Ordering::Relaxed),
+                channel_dropped: total_ch_drops,
                 bytes_received: state.bytes_received.load(Ordering::Relaxed),
                 last_error,
             });
@@ -256,9 +257,7 @@ impl CaptureSessionWorker {
         (stats, backpressure_notices)
     }
 
-    /// Signals all capture threads to exit, invokes `pcap_breakloop`, joins every thread,
-    /// and returns the final per-adapter stats snapshot plus any backpressure drop notices.
-    pub fn stop_and_join(mut self) -> (Vec<AdapterCaptureStats>, Vec<String>) {
+    fn shutdown_threads(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         for handle in &self.break_handles {
             handle.breakloop();
@@ -266,7 +265,19 @@ impl CaptureSessionWorker {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+    }
+
+    /// Signals all capture threads to exit, invokes `pcap_breakloop`, joins every thread,
+    /// and returns the final per-adapter stats snapshot plus any backpressure drop notices.
+    pub fn stop_and_join(mut self) -> (Vec<AdapterCaptureStats>, Vec<String>) {
+        self.shutdown_threads();
         self.snapshot_stats()
+    }
+}
+
+impl Drop for CaptureSessionWorker {
+    fn drop(&mut self) {
+        self.shutdown_threads();
     }
 }
 
@@ -408,15 +419,18 @@ pub fn start_capture_workers(
         });
     }
 
-    let mut started_adapters = Vec::with_capacity(prepared.len());
-    let mut adapter_states = Vec::with_capacity(prepared.len());
-    let mut break_handles = Vec::with_capacity(prepared.len());
-    let mut threads = Vec::with_capacity(prepared.len());
+    let mut worker = CaptureSessionWorker {
+        stop_flag: Arc::clone(&stop_flag),
+        started_adapters: Vec::with_capacity(prepared.len()),
+        adapter_states: Vec::with_capacity(prepared.len()),
+        break_handles: Vec::with_capacity(prepared.len()),
+        threads: Vec::with_capacity(prepared.len()),
+    };
 
     for (idx, item) in prepared.into_iter().enumerate() {
-        started_adapters.push(item.info);
-        adapter_states.push(Arc::clone(&item.shared));
-        break_handles.push(item.break_handle);
+        worker.started_adapters.push(item.info);
+        worker.adapter_states.push(Arc::clone(&item.shared));
+        worker.break_handles.push(item.break_handle);
 
         let thread_stop = Arc::clone(&stop_flag);
         let thread_frame_tx = frame_tx.clone();
@@ -436,16 +450,10 @@ pub fn start_capture_workers(
                 );
             })
             .map_err(|e| CoreError::Capture(format!("Failed to spawn capture thread: {e}")))?;
-        threads.push(handle);
+        worker.threads.push(handle);
     }
 
-    Ok(CaptureSessionWorker {
-        stop_flag,
-        started_adapters,
-        adapter_states,
-        break_handles,
-        threads,
-    })
+    Ok(worker)
 }
 
 fn run_adapter_capture_loop(
@@ -455,9 +463,9 @@ fn run_adapter_capture_loop(
     frame_tx: &mpsc::Sender<PipeEvent>,
     ctrl_tx: &mpsc::Sender<PipeEvent>,
 ) {
-    let mut last_stats_poll = Instant::now() - STATS_POLL_INTERVAL;
+    let mut last_stats_poll: Option<Instant> = None;
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Acquire) {
         match cap.next_packet() {
             Ok(pkt) => {
                 let ts_ns = i64::from(pkt.header.ts.tv_sec)
@@ -481,7 +489,7 @@ fn run_adapter_capture_loop(
             }
             Err(pcap::Error::TimeoutExpired) => {}
             Err(err) => {
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
                 let msg = format!(
@@ -499,9 +507,9 @@ fn run_adapter_capture_loop(
             }
         }
 
-        if last_stats_poll.elapsed() >= STATS_POLL_INTERVAL {
+        if last_stats_poll.is_none_or(|t| t.elapsed() >= STATS_POLL_INTERVAL) {
             refresh_pcap_stats(cap, shared);
-            last_stats_poll = Instant::now();
+            last_stats_poll = Some(Instant::now());
         }
     }
 
@@ -622,5 +630,32 @@ mod tests {
             msg.contains("Invalid BPF filter") || msg.contains("Failed to open Npcap adapter"),
             "unexpected capture error message: {msg}"
         );
+    }
+
+    #[test]
+    fn capture_session_worker_drop_stops_and_joins_cleanly() {
+        let adapters = list_npcap_adapters().expect("list adapters");
+        let Some(loopback) = adapters.into_iter().find(|a| a.is_loopback) else {
+            return;
+        };
+        let (frame_tx, _frame_rx) = mpsc::channel(16);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(16);
+        let cfg = AdapterCaptureConfig {
+            id: loopback.id,
+            name: loopback.name,
+            link_type: loopback.link_type,
+            bpf_filter: Some("udp port 54322".to_string()),
+            promiscuous: false,
+        };
+        match start_capture_workers(&[cfg], 16_384, frame_tx, ctrl_tx) {
+            Ok(worker) => {
+                // Dropping without explicit stop_and_join must stop and join all capture threads.
+                drop(worker);
+            }
+            Err(CoreError::Capture(_)) => {
+                // Acceptable only on hosts where Npcap restricts open() to Administrators.
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
     }
 }

@@ -154,6 +154,9 @@ pub enum PipeEvent {
     AdapterStats {
         /// Per-adapter Npcap packet/drop statistics.
         stats: Vec<AdapterCaptureStats>,
+        /// Cumulative Sysmon events dropped due to bounded IPC queue backpressure.
+        #[serde(default)]
+        sysmon_dropped: u64,
     },
     /// Real-time Windows Sysmon Event ID 1, 3, or 22 telemetry event.
     Sysmon(SysmonEvent),
@@ -164,6 +167,19 @@ pub enum PipeEvent {
         /// `true` if the capture worker cannot proceed and is terminating.
         fatal: bool,
     },
+}
+
+/// Overwrites a secret `String`'s UTF-8 buffer with zeros using volatile writes before clearing.
+pub fn zeroize_string(secret: &mut String) {
+    // SAFETY: Writing ASCII `0x00` bytes across the string's initialized length preserves valid UTF-8.
+    unsafe {
+        let bytes = secret.as_bytes_mut();
+        for b in bytes {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    secret.clear();
 }
 
 /// Performs constant-time comparison of an expected non-empty handshake token and a received token.
@@ -181,7 +197,7 @@ pub fn verify_handshake_token(expected: &str, received: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Serializes `msg` as JSON and writes a `u32` little-endian length-prefixed frame (max 16 MiB).
+/// Serializes `msg` as JSON and writes a single contiguous `u32` LE length-prefixed frame (max 16 MiB).
 pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<(), CoreError>
 where
     W: AsyncWrite + Unpin,
@@ -195,14 +211,22 @@ where
             MAX_IPC_FRAME_BYTES
         )));
     }
-    let len_le = (payload.len() as u32).to_le_bytes();
-    writer.write_all(&len_le).await?;
-    writer.write_all(&payload).await?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }
 
 /// Reads a `u32` little-endian length-prefixed JSON frame (max 16 MiB), returning `Ok(None)` on clean EOF.
+///
+/// # Cancel safety
+///
+/// This function is **not cancel-safe**. It awaits partial reads across both the 4-byte length
+/// header and the payload body; cancelling its future mid-frame (for example inside `tokio::select!`)
+/// discards already-consumed bytes and corrupts subsequent framing on the stream. Always drive
+/// `read_frame` from a dedicated reader task and forward decoded messages over an async channel.
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, CoreError>
 where
     R: AsyncRead + Unpin,
@@ -252,13 +276,15 @@ pub async fn server_perform_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(auth) = read_frame::<_, PipeAuth>(pipe).await? else {
+    let Some(mut auth) = read_frame::<_, PipeAuth>(pipe).await? else {
         return Err(CoreError::AuthFailed(
             "Capture worker disconnected before authenticating".to_string(),
         ));
     };
 
-    if !verify_handshake_token(expected_token, &auth.token) {
+    let matched = verify_handshake_token(expected_token, &auth.token);
+    zeroize_string(&mut auth.token);
+    if !matched {
         let _ = write_frame(
             pipe,
             &PipeEvent::Error {
@@ -272,18 +298,19 @@ where
         ));
     }
 
-    let handshake = PipeHandshake {
+    let mut handshake = PipeHandshake {
         token: expected_token.to_string(),
         adapters,
         in_ram_snaplen,
         enable_sysmon,
     };
-    write_frame(pipe, &handshake).await?;
-    Ok(())
+    let res = write_frame(pipe, &handshake).await;
+    zeroize_string(&mut handshake.token);
+    res
 }
 
 /// Client-side Named Pipe handshake: sends [`PipeAuth`], reads server [`PipeHandshake`] (or rejection error),
-/// and verifies the echoed token before returning the capture configuration.
+/// verifies the echoed token, and clears the in-memory token from the returned [`PipeHandshake`].
 pub async fn client_perform_handshake<S>(
     pipe: &mut S,
     token: &str,
@@ -297,13 +324,12 @@ where
         ));
     }
 
-    write_frame(
-        pipe,
-        &PipeAuth {
-            token: token.to_string(),
-        },
-    )
-    .await?;
+    let mut auth = PipeAuth {
+        token: token.to_string(),
+    };
+    let send_res = write_frame(pipe, &auth).await;
+    zeroize_string(&mut auth.token);
+    send_res?;
 
     let Some(raw_val) = read_frame::<_, serde_json::Value>(pipe).await? else {
         return Err(CoreError::AuthFailed(
@@ -321,8 +347,10 @@ where
         };
     }
 
-    let handshake: PipeHandshake = serde_json::from_value(raw_val)?;
-    if !verify_handshake_token(token, &handshake.token) {
+    let mut handshake: PipeHandshake = serde_json::from_value(raw_val)?;
+    let matched = verify_handshake_token(token, &handshake.token);
+    zeroize_string(&mut handshake.token);
+    if !matched {
         let _ = write_frame(
             pipe,
             &PipeEvent::Error {
@@ -365,11 +393,38 @@ mod tests {
             Err(CoreError::Io(_))
         ));
 
+        let mut zero_len_header = io::Cursor::new(vec![0u8, 0, 0, 0]);
+        assert!(matches!(
+            read_frame::<_, PipeControl>(&mut zero_len_header).await,
+            Err(CoreError::Parse(_))
+        ));
+
+        let mut mid_body_eof = vec![10u8, 0, 0, 0];
+        mid_body_eof.extend_from_slice(b"abc");
+        let mut mid_body_cursor = io::Cursor::new(mid_body_eof);
+        assert!(matches!(
+            read_frame::<_, PipeControl>(&mut mid_body_cursor).await,
+            Err(CoreError::Io(ref e)) if e.kind() == ErrorKind::UnexpectedEof
+        ));
+
         let oversized_len = ((MAX_IPC_FRAME_BYTES as u32) + 1).to_le_bytes().to_vec();
         let mut oversized_cursor = io::Cursor::new(oversized_len);
         assert!(matches!(
             read_frame::<_, PipeControl>(&mut oversized_cursor).await,
             Err(CoreError::Parse(_))
+        ));
+
+        let mut secret = "super-secret-32-byte-token-value".to_string();
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
+
+        let legacy_stats_event: PipeEvent = serde_json::from_str(
+            r#"{"type":"adapter_stats","stats":[]}"#,
+        )
+        .expect("AdapterStats without sysmon_dropped must default to 0");
+        assert!(matches!(
+            legacy_stats_event,
+            PipeEvent::AdapterStats { stats, sysmon_dropped: 0 } if stats.is_empty()
         ));
 
         let mut out = Vec::new();
@@ -489,7 +544,7 @@ mod tests {
         let handshake = client_perform_handshake(&mut good_client, expected_token)
             .await
             .expect("client handshake succeeds");
-        assert_eq!(handshake.token, expected_token);
+        assert!(handshake.token.is_empty(), "handshake token must be zeroized after verification");
         assert_eq!(handshake.adapters, sample_adapters);
         assert_eq!(handshake.in_ram_snaplen, 16_384);
         assert!(handshake.enable_sysmon);
@@ -519,5 +574,85 @@ mod tests {
         assert_eq!(ctrl, Some(PipeControl::Stop));
 
         good_server_task.await.expect("valid server task join");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn concurrent_duplex_pipe_with_dedicated_reader_task_receives_stop_cleanly() {
+        use tokio::net::windows::named_pipe::{ClientOptions, PipeMode, ServerOptions};
+        use uuid::Uuid;
+
+        let pipe_name = format!(
+            r"\\.\pipe\netpath-ipc-duplex-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        );
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .pipe_mode(PipeMode::Byte)
+            .create(&pipe_name)
+            .expect("create duplex test pipe");
+
+        let server_task = tokio::spawn(async move {
+            server.connect().await.expect("connect");
+            let (mut s_read, mut s_write) = tokio::io::split(server);
+            let mut frames_seen = 0u32;
+            while let Some(ev) = read_frame::<_, PipeEvent>(&mut s_read)
+                .await
+                .expect("read PipeEvent")
+            {
+                if matches!(ev, PipeEvent::RawFrame { .. }) {
+                    frames_seen += 1;
+                    if frames_seen == 5 {
+                        write_frame(&mut s_write, &PipeControl::Stop)
+                            .await
+                            .expect("send Stop concurrently");
+                    }
+                }
+            }
+            frames_seen
+        });
+
+        let client = ClientOptions::new().open(&pipe_name).expect("open client");
+        let (mut c_read, mut c_write) = tokio::io::split(client);
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel(4);
+        let reader = tokio::spawn(async move {
+            while let Ok(Some(ctrl)) = read_frame::<_, PipeControl>(&mut c_read).await {
+                let _ = ctrl_tx.send(ctrl).await;
+            }
+        });
+
+        let mut seq = 0u32;
+        loop {
+            let frame = PipeEvent::RawFrame {
+                timestamp_ns: i64::from(seq),
+                adapter_id: "npf-1".to_string(),
+                adapter_name: "Loopback".to_string(),
+                link_type: LinkType::Null,
+                orig_len: 64,
+                raw_bytes: vec![0xAAu8; 64],
+            };
+            seq += 1;
+            tokio::select! {
+                biased;
+                Some(ctrl) = ctrl_rx.recv() => {
+                    assert_eq!(ctrl, PipeControl::Stop);
+                    break;
+                }
+                res = write_frame(&mut c_write, &frame) => {
+                    res.expect("write frame");
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(c_write);
+        reader.abort();
+        let _ = reader.await;
+        let frames_seen = tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+            .await
+            .expect("server task should observe EOF promptly")
+            .expect("join server");
+        assert!(frames_seen >= 5);
     }
 }

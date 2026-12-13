@@ -863,6 +863,7 @@ impl SqliteStore {
         let packets_received_total: u64 = sess.adapters.iter().map(|a| a.packets_received).sum();
         let packets_dropped_total: u64 = sess.adapters.iter().map(|a| a.packets_dropped).sum();
         let if_dropped_total: u64 = sess.adapters.iter().map(|a| a.if_dropped).sum();
+        let channel_dropped_total: u64 = sess.adapters.iter().map(|a| a.channel_dropped).sum();
 
         let npcap_status = match sess.mode {
             CaptureMode::LiveNpcap => "Active".to_string(),
@@ -892,7 +893,7 @@ impl SqliteStore {
                 packets_received_total,
                 packets_dropped_total,
                 if_dropped_total,
-                channel_dropped_total: 0,
+                channel_dropped_total,
                 adapters: sess.adapters.clone(),
             },
             session: Some(sess),
@@ -2110,6 +2111,7 @@ mod tests {
                 packets_received: 2,
                 packets_dropped: 0,
                 if_dropped: 0,
+                channel_dropped: 0,
                 bytes_received: 200,
                 last_error: None,
             }],

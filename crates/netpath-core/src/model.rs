@@ -217,6 +217,9 @@ pub struct AdapterCaptureStats {
     pub packets_dropped: u64,
     /// Frames dropped by the network interface or driver (`ps_ifdrop`).
     pub if_dropped: u64,
+    /// Frames dropped by bounded internal IPC queues due to backpressure.
+    #[serde(default)]
+    pub channel_dropped: u64,
     /// Total captured frame bytes observed from this adapter.
     pub bytes_received: u64,
     /// Last non-fatal capture or BPF error message for this adapter, if any.
@@ -961,9 +964,16 @@ mod tests {
             packets_received: 100,
             packets_dropped: 2,
             if_dropped: 0,
+            channel_dropped: 3,
             bytes_received: 65_536,
             last_error: None,
         };
+        assert_eq!(stats.channel_dropped, 3);
+        let legacy_stats: AdapterCaptureStats = serde_json::from_str(
+            r#"{"adapter_id":"id","adapter_name":"Wi-Fi","link_type":"ethernet","bpf_filter":null,"packets_received":1,"packets_dropped":0,"if_dropped":0,"bytes_received":64,"last_error":null}"#,
+        )
+        .expect("legacy AdapterCaptureStats JSON without channel_dropped must deserialize with 0");
+        assert_eq!(legacy_stats.channel_dropped, 0);
 
         let session = CaptureSession {
             session_id: "sess-1".to_string(),

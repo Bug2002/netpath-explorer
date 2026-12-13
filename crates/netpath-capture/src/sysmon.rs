@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use netpath_core::{CoreError, SysmonEvent, SysmonEventKind};
+use netpath_core::{CoreError, PipeEvent, SysmonEvent, SysmonEventKind};
 use tokio::sync::mpsc;
 
 const SYSMON_CHANNEL: &str = "Microsoft-Windows-Sysmon/Operational";
@@ -20,7 +20,7 @@ pub struct SysmonSubscription {
 
 impl SysmonSubscription {
     /// Honest human-readable Sysmon availability status (`"Active"`, `"Disabled"`,
-    /// `"Unavailable — requires Administrator"`, etc.).
+    /// `"Unavailable — requires Administrator"`, `"Unavailable — Sysmon channel not found"`, etc.).
     pub fn status(&self) -> &str {
         &self.status
     }
@@ -43,18 +43,20 @@ impl SysmonSubscription {
 ///
 /// Never fails or aborts Npcap capture when unprivileged or when Sysmon is absent; instead,
 /// returns a degraded [`SysmonSubscription`] whose [`SysmonSubscription::status`] reports
-/// `"Unavailable — requires Administrator"` (on `ERROR_ACCESS_DENIED`) or the specific reason.
+/// `"Unavailable — requires Administrator"` (on `ERROR_ACCESS_DENIED`),
+/// `"Unavailable — Sysmon channel not found"` (when elevated and channel is absent), or the error.
 pub fn start_sysmon_subscription(
     tx: mpsc::Sender<SysmonEvent>,
+    error_tx: mpsc::Sender<PipeEvent>,
     channel_dropped: Arc<AtomicU64>,
 ) -> SysmonSubscription {
     #[cfg(windows)]
     {
-        win_impl::start_sysmon_subscription(tx, channel_dropped)
+        win_impl::start_sysmon_subscription(tx, error_tx, channel_dropped)
     }
     #[cfg(not(windows))]
     {
-        let _ = (tx, channel_dropped);
+        let _ = (tx, error_tx, channel_dropped);
         SysmonSubscription {
             status: "Unavailable — Windows Event Log only".to_string(),
         }
@@ -62,7 +64,6 @@ pub fn start_sysmon_subscription(
 }
 
 /// Returns `true` if the current Windows process holds an elevated Administrator token.
-#[cfg(test)]
 pub fn is_process_elevated() -> bool {
     #[cfg(windows)]
     {
@@ -72,6 +73,33 @@ pub fn is_process_elevated() -> bool {
     {
         false
     }
+}
+
+/// Maps Win32 `EvtSubscribe` failure codes and privilege level into an honest status string.
+pub fn classify_sysmon_subscribe_error(
+    win32_code: u32,
+    elevated: bool,
+    display_err: &str,
+) -> String {
+    const WIN32_ACCESS_DENIED: u32 = 5;
+    const WIN32_EVT_CHANNEL_NOT_FOUND: u32 = 15007;
+
+    match win32_code {
+        WIN32_ACCESS_DENIED => "Unavailable — requires Administrator".to_string(),
+        WIN32_EVT_CHANNEL_NOT_FOUND => {
+            if elevated {
+                "Unavailable — Sysmon channel not found".to_string()
+            } else {
+                "Unavailable — requires Administrator".to_string()
+            }
+        }
+        _ => format!("Unavailable — {display_err}"),
+    }
+}
+
+/// Formats a Win32 error delivered via `EvtSubscribeActionError` for non-fatal reporting.
+pub fn format_sysmon_action_error(raw_code: isize) -> String {
+    format!("Sysmon subscription reported Win32 error code {raw_code}")
 }
 
 /// Parses a rendered Windows Event XML payload for Sysmon Event IDs 1 (`ProcessCreate`),
@@ -451,24 +479,22 @@ mod win_impl {
     use std::mem::size_of;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_EVT_CHANNEL_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, WIN32_ERROR,
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, WIN32_ERROR,
     };
-    #[cfg(test)]
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    #[cfg(test)]
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::EventLog::{
         EvtClose, EvtRender, EvtRenderEventXml, EvtSubscribe, EvtSubscribeActionDeliver,
-        EvtSubscribeToFutureEvents, EVT_HANDLE, EVT_SUBSCRIBE_NOTIFY_ACTION,
+        EvtSubscribeActionError, EvtSubscribeToFutureEvents, EVT_HANDLE,
+        EVT_SUBSCRIBE_NOTIFY_ACTION,
     };
-    #[cfg(test)]
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     struct SysmonCallbackContext {
         closed: AtomicBool,
         tx: mpsc::Sender<SysmonEvent>,
+        error_tx: mpsc::Sender<PipeEvent>,
         channel_dropped: Arc<AtomicU64>,
     }
 
@@ -494,7 +520,6 @@ mod win_impl {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_process_elevated() -> bool {
         let mut token_handle = HANDLE::default();
         // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token_handle` receives an owned token handle.
@@ -521,6 +546,7 @@ mod win_impl {
 
     pub(super) fn start_sysmon_subscription(
         tx: mpsc::Sender<SysmonEvent>,
+        error_tx: mpsc::Sender<PipeEvent>,
         channel_dropped: Arc<AtomicU64>,
     ) -> SysmonSubscription {
         let channel_w: Vec<u16> = SYSMON_CHANNEL
@@ -535,6 +561,7 @@ mod win_impl {
         let context = Arc::new(SysmonCallbackContext {
             closed: AtomicBool::new(false),
             tx,
+            error_tx,
             channel_dropped,
         });
         let raw_ctx = Arc::into_raw(Arc::clone(&context));
@@ -568,15 +595,14 @@ mod win_impl {
                 unsafe {
                     drop(Arc::from_raw(raw_ctx));
                 }
-                let status = match WIN32_ERROR::from_error(&err) {
-                    Some(ERROR_ACCESS_DENIED) => {
-                        "Unavailable — requires Administrator".to_string()
-                    }
-                    Some(ERROR_EVT_CHANNEL_NOT_FOUND) => {
-                        "Unavailable — requires Administrator".to_string()
-                    }
-                    _ => format!("Unavailable — {err}"),
-                };
+                let win32_code = WIN32_ERROR::from_error(&err)
+                    .map(|c| c.0)
+                    .unwrap_or_else(|| (err.code().0 as u32) & 0xFFFF);
+                let status = classify_sysmon_subscribe_error(
+                    win32_code,
+                    super::is_process_elevated(),
+                    &err.to_string(),
+                );
                 SysmonSubscription {
                     status,
                     _guard: None,
@@ -591,12 +617,22 @@ mod win_impl {
         event: EVT_HANDLE,
     ) -> u32 {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if user_context.is_null() || action != EvtSubscribeActionDeliver || event.is_invalid() {
+            if user_context.is_null() {
                 return;
             }
             // SAFETY: `user_context` points to a live `SysmonCallbackContext` while `EvtSubscribe` is active.
             let ctx = unsafe { &*(user_context as *const SysmonCallbackContext) };
             if ctx.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if action == EvtSubscribeActionError {
+                let _ = ctx.error_tx.try_send(PipeEvent::Error {
+                    message: format_sysmon_action_error(event.0),
+                    fatal: false,
+                });
+                return;
+            }
+            if action != EvtSubscribeActionDeliver || event.is_invalid() {
                 return;
             }
             if let Some(xml) = render_event_xml(event) {
@@ -781,8 +817,9 @@ mod tests {
     #[test]
     fn sysmon_subscription_degrades_gracefully_when_unprivileged() {
         let (tx, _rx) = mpsc::channel(16);
+        let (err_tx, _err_rx) = mpsc::channel(16);
         let dropped = Arc::new(AtomicU64::new(0));
-        let sub = start_sysmon_subscription(tx, dropped);
+        let sub = start_sysmon_subscription(tx, err_tx, dropped);
         if is_process_elevated() {
             assert!(
                 sub.status() == "Active" || sub.status().starts_with("Unavailable"),
@@ -794,5 +831,30 @@ mod tests {
             assert_eq!(sub.status(), "Unavailable — requires Administrator");
             assert!(!sub.is_active());
         }
+    }
+
+    #[test]
+    fn sysmon_subscribe_error_classification_and_action_error_formatting_are_honest() {
+        assert_eq!(
+            classify_sysmon_subscribe_error(5, false, "Access is denied"),
+            "Unavailable — requires Administrator"
+        );
+        assert_eq!(
+            classify_sysmon_subscribe_error(5, true, "Access is denied"),
+            "Unavailable — requires Administrator"
+        );
+        assert_eq!(
+            classify_sysmon_subscribe_error(15007, true, "Channel not found"),
+            "Unavailable — Sysmon channel not found"
+        );
+        assert_eq!(
+            classify_sysmon_subscribe_error(15007, false, "Channel not found"),
+            "Unavailable — requires Administrator"
+        );
+        assert_eq!(
+            classify_sysmon_subscribe_error(87, true, "Invalid parameter"),
+            "Unavailable — Invalid parameter"
+        );
+        assert!(format_sysmon_action_error(15011).contains("15011"));
     }
 }

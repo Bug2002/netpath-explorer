@@ -679,6 +679,7 @@ fn import_pcap_inner(
         packets_received: 0,
         packets_dropped: 0,
         if_dropped: 0,
+        channel_dropped: 0,
         bytes_received: 0,
         last_error: (!link_type.is_supported())
             .then(|| format!("Unsupported link-layer encapsulation (DLT {raw_dlt})")),
@@ -792,6 +793,7 @@ fn idb_to_iface_meta(idx: usize, idb: &InterfaceDescriptionBlock<'_>) -> Section
             packets_received: 0,
             packets_dropped: 0,
             if_dropped: 0,
+            channel_dropped: 0,
             bytes_received: 0,
             last_error: (!link_type.is_supported())
                 .then(|| format!("Unsupported link-layer encapsulation (DLT {raw_dlt})")),
