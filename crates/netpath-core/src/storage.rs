@@ -15,12 +15,14 @@ use crate::correlator::CorrelatedOutput;
 use crate::detection::default_detection_rules;
 use crate::model::{
     AdapterCaptureStats, AlertFilter, AlertRecord, AlertSeverity, AlertSource, AlertStatus,
-    AnonymizerEntry, AnonymizerKind, AppSettings, ArpConflict, AuditLogEntry, CaptureMode,
-    CaptureSession, Confidence, CoreError, DetectionRule, Device, DeviceInterface, DeviceType,
-    Direction, DnsEvent, FileAccessEvent, FlowEvidence, FlowRecord, GeoRecord, HostBaseline,
-    HttpRequest, InventoryAsset, L2DiscoveryEvent, L2DiscoveryProtocol, LinkRecord, LinkStatus,
-    MitreMapping, PacketRecord, PrivacyMode, ProbeProtocol, ProcessRecord, RouteHop, RouteTrace,
-    SensorHealth, SnmpPollResult, SnmpTargetConfig, TlsSession, TopologyLayer,
+    AnonymizerEntry, AnonymizerKind, AppSettings, ArpConflict, AuditLogEntry, BlastRadiusSummary,
+    CaptureMode, CaptureSession, Confidence, CoreError, DetectionRule, Device, DeviceInterface,
+    DeviceType, Direction, DnsEvent, ExternalCommitRef, FileAccessEvent, FlowEvidence, FlowRecord,
+    GeoRecord, HostBaseline, HttpRequest, IncidentEventKind, IncidentRecord, IncidentStatus,
+    IncidentTimelineEvent, IntegrationConfig, IntegrationKind, InventoryAsset, L2DiscoveryEvent,
+    L2DiscoveryProtocol, LinkRecord, LinkStatus, MitreMapping, PacketRecord, PrivacyMode,
+    ProbeProtocol, ProcessRecord, RouteHop, RouteTrace, SensorHealth, SnmpPollResult,
+    SnmpTargetConfig, TlsSession, TopologyLayer,
 };
 
 const MIN_SEGMENT_BYTES: u64 = 512;
@@ -1981,6 +1983,228 @@ impl SqliteStore {
         collect_rows(rows)
     }
 
+    /// Inserts or updates an [`IncidentRecord`] and replaces/merges its timeline events atomically.
+    pub fn upsert_incident(&self, incident: &IncidentRecord) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let blast_json = incident
+            .blast_radius
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        tx.execute(
+            "INSERT INTO incidents (
+                incident_id, title, summary, severity, status, target_ip,
+                affected_device_ids_json, affected_flow_ids_json, linked_alert_ids_json,
+                commit_refs_json, external_refs_json, postmortem_note, blast_radius_json,
+                created_at_ns, updated_at_ns, resolved_at_ns
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16
+            )
+            ON CONFLICT(incident_id) DO UPDATE SET
+                title = excluded.title,
+                summary = excluded.summary,
+                severity = excluded.severity,
+                status = excluded.status,
+                target_ip = COALESCE(excluded.target_ip, incidents.target_ip),
+                affected_device_ids_json = excluded.affected_device_ids_json,
+                affected_flow_ids_json = excluded.affected_flow_ids_json,
+                linked_alert_ids_json = excluded.linked_alert_ids_json,
+                commit_refs_json = excluded.commit_refs_json,
+                external_refs_json = excluded.external_refs_json,
+                postmortem_note = excluded.postmortem_note,
+                blast_radius_json = COALESCE(excluded.blast_radius_json, incidents.blast_radius_json),
+                updated_at_ns = excluded.updated_at_ns,
+                resolved_at_ns = excluded.resolved_at_ns",
+            params![
+                incident.incident_id,
+                incident.title,
+                incident.summary,
+                alert_severity_to_str(incident.severity),
+                incident_status_to_str(incident.status),
+                incident.target_ip,
+                serde_json::to_string(&incident.affected_device_ids)?,
+                serde_json::to_string(&incident.affected_flow_ids)?,
+                serde_json::to_string(&incident.linked_alert_ids)?,
+                serde_json::to_string(&incident.commit_refs)?,
+                serde_json::to_string(&incident.external_refs)?,
+                incident.postmortem_note,
+                blast_json,
+                incident.created_at_ns,
+                incident.updated_at_ns,
+                incident.resolved_at_ns,
+            ],
+        )
+        .map_err(db_err)?;
+
+        for ev in &incident.timeline {
+            tx.execute(
+                "INSERT INTO incident_timeline (
+                    event_id, incident_id, timestamp_ns, kind, actor, message, reference_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(event_id) DO NOTHING",
+                params![
+                    ev.event_id,
+                    incident.incident_id,
+                    ev.timestamp_ns,
+                    incident_event_kind_to_str(ev.kind),
+                    ev.actor,
+                    ev.message,
+                    ev.reference_id,
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists all persisted incidents ordered newest-first with full chronological timelines.
+    pub fn list_incidents(&self) -> Result<Vec<IncidentRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT incident_id, title, summary, severity, status, target_ip,
+                        affected_device_ids_json, affected_flow_ids_json, linked_alert_ids_json,
+                        commit_refs_json, external_refs_json, postmortem_note, blast_radius_json,
+                        created_at_ns, updated_at_ns, resolved_at_ns
+                 FROM incidents
+                 ORDER BY updated_at_ns DESC, rowid DESC
+                 LIMIT 500",
+            )
+            .map_err(db_err)?;
+        let mut incidents = collect_rows(stmt.query_map([], row_to_incident).map_err(db_err)?)?;
+        for inc in &mut incidents {
+            inc.timeline = load_incident_timeline(&conn, &inc.incident_id)?;
+        }
+        Ok(incidents)
+    }
+
+    /// Loads a single [`IncidentRecord`] with its timeline by ID.
+    pub fn get_incident(&self, incident_id: &str) -> Result<Option<IncidentRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT incident_id, title, summary, severity, status, target_ip,
+                        affected_device_ids_json, affected_flow_ids_json, linked_alert_ids_json,
+                        commit_refs_json, external_refs_json, postmortem_note, blast_radius_json,
+                        created_at_ns, updated_at_ns, resolved_at_ns
+                 FROM incidents
+                 WHERE incident_id = ?1",
+            )
+            .map_err(db_err)?;
+        let Some(mut inc) = stmt
+            .query_row(params![incident_id], row_to_incident)
+            .optional()
+            .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        inc.timeline = load_incident_timeline(&conn, &inc.incident_id)?;
+        Ok(Some(inc))
+    }
+
+    /// Saves or updates an explicit opt-in [`IntegrationConfig`].
+    pub fn save_integration(&self, cfg: &IntegrationConfig) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO integrations (
+                integration_id, kind, name, base_url, project_or_repo,
+                token_or_webhook, enabled, read_only, last_sync_ns, last_status
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(integration_id) DO UPDATE SET
+                kind = excluded.kind,
+                name = excluded.name,
+                base_url = excluded.base_url,
+                project_or_repo = excluded.project_or_repo,
+                token_or_webhook = excluded.token_or_webhook,
+                enabled = excluded.enabled,
+                read_only = excluded.read_only,
+                last_sync_ns = COALESCE(excluded.last_sync_ns, integrations.last_sync_ns),
+                last_status = COALESCE(excluded.last_status, integrations.last_status)",
+            params![
+                cfg.integration_id,
+                integration_kind_to_str(cfg.kind),
+                cfg.name,
+                cfg.base_url,
+                cfg.project_or_repo,
+                cfg.token_or_webhook,
+                i64::from(cfg.enabled),
+                i64::from(cfg.read_only),
+                cfg.last_sync_ns,
+                cfg.last_status,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists configured external integrations.
+    pub fn list_integrations(&self) -> Result<Vec<IntegrationConfig>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT integration_id, kind, name, base_url, project_or_repo,
+                        token_or_webhook, enabled, read_only, last_sync_ns, last_status
+                 FROM integrations
+                 ORDER BY rowid ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_integration).map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Loads a single integration config by ID.
+    pub fn get_integration(
+        &self,
+        integration_id: &str,
+    ) -> Result<Option<IntegrationConfig>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT integration_id, kind, name, base_url, project_or_repo,
+                        token_or_webhook, enabled, read_only, last_sync_ns, last_status
+                 FROM integrations
+                 WHERE integration_id = ?1",
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![integration_id], row_to_integration)
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Deletes a configured integration by ID.
+    pub fn delete_integration(&self, integration_id: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM integrations WHERE integration_id = ?1",
+            params![integration_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Records the latest sync/export timestamp and sanitized status message for an integration.
+    pub fn update_integration_sync_status(
+        &self,
+        integration_id: &str,
+        synced_at_ns: i64,
+        status: &str,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE integrations SET last_sync_ns = ?1, last_status = ?2 WHERE integration_id = ?3",
+            params![synced_at_ns, status, integration_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// Deletes all captured/imported session telemetry while preserving settings and audit logs.
     pub fn reset_session_data(&self) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
@@ -1988,7 +2212,9 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         tx.execute_batch(
-            "DELETE FROM file_access_events;
+            "DELETE FROM incident_timeline;
+             DELETE FROM incidents;
+             DELETE FROM file_access_events;
              DELETE FROM alerts;
              DELETE FROM host_baselines;
              DELETE FROM l2_discoveries;
@@ -2639,6 +2865,57 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), CoreError> {
              CREATE INDEX IF NOT EXISTS idx_file_access_pid_ts ON file_access_events(pid, timestamp_ns DESC);
 
              PRAGMA user_version = 5;",
+        )
+        .map_err(db_err)?;
+    }
+
+    if schema_version < 6 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS incidents (
+                 incident_id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 severity TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 target_ip TEXT,
+                 affected_device_ids_json TEXT NOT NULL,
+                 affected_flow_ids_json TEXT NOT NULL,
+                 linked_alert_ids_json TEXT NOT NULL,
+                 commit_refs_json TEXT NOT NULL,
+                 external_refs_json TEXT NOT NULL,
+                 postmortem_note TEXT,
+                 blast_radius_json TEXT,
+                 created_at_ns INTEGER NOT NULL,
+                 updated_at_ns INTEGER NOT NULL,
+                 resolved_at_ns INTEGER
+             );
+
+             CREATE TABLE IF NOT EXISTS incident_timeline (
+                 event_id TEXT PRIMARY KEY,
+                 incident_id TEXT NOT NULL REFERENCES incidents(incident_id) ON DELETE CASCADE,
+                 timestamp_ns INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 actor TEXT NOT NULL,
+                 message TEXT NOT NULL,
+                 reference_id TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS integrations (
+                 integration_id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 base_url TEXT,
+                 project_or_repo TEXT,
+                 token_or_webhook TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 read_only INTEGER NOT NULL DEFAULT 1,
+                 last_sync_ns INTEGER,
+                 last_status TEXT
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_incident_timeline_inc_ts ON incident_timeline(incident_id, timestamp_ns ASC);
+
+             PRAGMA user_version = 6;",
         )
         .map_err(db_err)?;
     }
@@ -3515,6 +3792,176 @@ fn parse_privacy_mode(s: &str) -> rusqlite::Result<PrivacyMode> {
             format!("unknown privacy_mode: {s}"),
         ))),
     }
+}
+
+fn incident_status_to_str(st: IncidentStatus) -> &'static str {
+    match st {
+        IncidentStatus::Open => "open",
+        IncidentStatus::Acknowledged => "acknowledged",
+        IncidentStatus::Investigating => "investigating",
+        IncidentStatus::Mitigated => "mitigated",
+        IncidentStatus::Resolved => "resolved",
+    }
+}
+
+fn parse_incident_status(s: &str) -> rusqlite::Result<IncidentStatus> {
+    match s {
+        "open" => Ok(IncidentStatus::Open),
+        "acknowledged" => Ok(IncidentStatus::Acknowledged),
+        "investigating" => Ok(IncidentStatus::Investigating),
+        "mitigated" => Ok(IncidentStatus::Mitigated),
+        "resolved" => Ok(IncidentStatus::Resolved),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown incident status: {s}"),
+        ))),
+    }
+}
+
+fn incident_event_kind_to_str(k: IncidentEventKind) -> &'static str {
+    match k {
+        IncidentEventKind::Detected => "detected",
+        IncidentEventKind::OutageCheck => "outage_check",
+        IncidentEventKind::Acknowledged => "acknowledged",
+        IncidentEventKind::Note => "note",
+        IncidentEventKind::CommitLink => "commit_link",
+        IncidentEventKind::IntegrationSync => "integration_sync",
+        IncidentEventKind::StatusChange => "status_change",
+        IncidentEventKind::Postmortem => "postmortem",
+        IncidentEventKind::AlertLinked => "alert_linked",
+        IncidentEventKind::Recovered => "recovered",
+    }
+}
+
+fn parse_incident_event_kind(s: &str) -> rusqlite::Result<IncidentEventKind> {
+    match s {
+        "detected" => Ok(IncidentEventKind::Detected),
+        "outage_check" => Ok(IncidentEventKind::OutageCheck),
+        "acknowledged" => Ok(IncidentEventKind::Acknowledged),
+        "note" => Ok(IncidentEventKind::Note),
+        "commit_link" => Ok(IncidentEventKind::CommitLink),
+        "integration_sync" => Ok(IncidentEventKind::IntegrationSync),
+        "status_change" => Ok(IncidentEventKind::StatusChange),
+        "postmortem" => Ok(IncidentEventKind::Postmortem),
+        "alert_linked" => Ok(IncidentEventKind::AlertLinked),
+        "recovered" => Ok(IncidentEventKind::Recovered),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown incident event kind: {s}"),
+        ))),
+    }
+}
+
+fn integration_kind_to_str(k: IntegrationKind) -> &'static str {
+    match k {
+        IntegrationKind::Github => "github",
+        IntegrationKind::Jira => "jira",
+        IntegrationKind::Pagerduty => "pagerduty",
+        IntegrationKind::SlackWebhook => "slack_webhook",
+        IntegrationKind::TeamsWebhook => "teams_webhook",
+    }
+}
+
+fn parse_integration_kind(s: &str) -> rusqlite::Result<IntegrationKind> {
+    match s {
+        "github" => Ok(IntegrationKind::Github),
+        "jira" => Ok(IntegrationKind::Jira),
+        "pagerduty" => Ok(IntegrationKind::Pagerduty),
+        "slack_webhook" => Ok(IntegrationKind::SlackWebhook),
+        "teams_webhook" => Ok(IntegrationKind::TeamsWebhook),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown integration kind: {s}"),
+        ))),
+    }
+}
+
+fn load_incident_timeline(
+    conn: &Connection,
+    incident_id: &str,
+) -> Result<Vec<IncidentTimelineEvent>, CoreError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT event_id, incident_id, timestamp_ns, kind, actor, message, reference_id
+             FROM incident_timeline
+             WHERE incident_id = ?1
+             ORDER BY timestamp_ns ASC, rowid ASC",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![incident_id], |row| {
+            let kind_str: String = row.get(3)?;
+            Ok(IncidentTimelineEvent {
+                event_id: row.get(0)?,
+                incident_id: row.get(1)?,
+                timestamp_ns: row.get(2)?,
+                kind: parse_incident_event_kind(&kind_str)?,
+                actor: row.get(4)?,
+                message: row.get(5)?,
+                reference_id: row.get(6)?,
+            })
+        })
+        .map_err(db_err)?;
+    collect_rows(rows)
+}
+
+fn row_to_incident(row: &Row<'_>) -> rusqlite::Result<IncidentRecord> {
+    let sev_str: String = row.get(3)?;
+    let st_str: String = row.get(4)?;
+    let dev_json: String = row.get(6)?;
+    let flow_json: String = row.get(7)?;
+    let alert_json: String = row.get(8)?;
+    let commit_json: String = row.get(9)?;
+    let ext_json: String = row.get(10)?;
+    let blast_json: Option<String> = row.get(12)?;
+
+    let affected_device_ids: Vec<String> = serde_json::from_str(&dev_json).map_err(from_sql_other)?;
+    let affected_flow_ids: Vec<String> = serde_json::from_str(&flow_json).map_err(from_sql_other)?;
+    let linked_alert_ids: Vec<String> = serde_json::from_str(&alert_json).map_err(from_sql_other)?;
+    let commit_refs: Vec<ExternalCommitRef> = serde_json::from_str(&commit_json).map_err(from_sql_other)?;
+    let external_refs: Vec<String> = serde_json::from_str(&ext_json).map_err(from_sql_other)?;
+    let blast_radius: Option<BlastRadiusSummary> = blast_json
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(from_sql_other)?;
+
+    Ok(IncidentRecord {
+        incident_id: row.get(0)?,
+        title: row.get(1)?,
+        summary: row.get(2)?,
+        severity: parse_alert_severity(&sev_str)?,
+        status: parse_incident_status(&st_str)?,
+        target_ip: row.get(5)?,
+        affected_device_ids,
+        affected_flow_ids,
+        linked_alert_ids,
+        commit_refs,
+        external_refs,
+        postmortem_note: row.get(11)?,
+        blast_radius,
+        created_at_ns: row.get(13)?,
+        updated_at_ns: row.get(14)?,
+        resolved_at_ns: row.get(15)?,
+        timeline: Vec::new(),
+    })
+}
+
+fn row_to_integration(row: &Row<'_>) -> rusqlite::Result<IntegrationConfig> {
+    let kind_str: String = row.get(1)?;
+    let enabled_i: i64 = row.get(6)?;
+    let ro_i: i64 = row.get(7)?;
+    Ok(IntegrationConfig {
+        integration_id: row.get(0)?,
+        kind: parse_integration_kind(&kind_str)?,
+        name: row.get(2)?,
+        base_url: row.get(3)?,
+        project_or_repo: row.get(4)?,
+        token_or_webhook: row.get(5)?,
+        enabled: enabled_i != 0,
+        read_only: ro_i != 0,
+        last_sync_ns: row.get(8)?,
+        last_status: row.get(9)?,
+    })
 }
 
 fn anonymizer_kind_to_str(kind: AnonymizerKind) -> &'static str {
@@ -5326,7 +5773,7 @@ mod tests {
         {
             let conn = store.lock_conn().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 5);
+            assert!(ver >= 5);
         }
 
         let entry = AnonymizerEntry {
@@ -5358,5 +5805,65 @@ mod tests {
         store.reset_session_data().unwrap();
         assert!(store.list_file_access_events(None).unwrap().is_empty());
         assert_eq!(store.list_anonymizer_entries().unwrap(), vec![entry]);
+    }
+
+    #[test]
+    fn sqlite_v6_migration_persists_incidents_timeline_and_integrations() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 6);
+        }
+
+        let inc = IncidentRecord {
+            incident_id: "inc-v6-1".to_string(),
+            title: "ISP Flap".to_string(),
+            summary: "Packet loss".to_string(),
+            severity: AlertSeverity::High,
+            status: IncidentStatus::Investigating,
+            target_ip: Some("198.51.100.1".to_string()),
+            affected_device_ids: vec!["ip:198.51.100.1".to_string()],
+            affected_flow_ids: vec!["f-1".to_string()],
+            linked_alert_ids: vec![],
+            commit_refs: vec![],
+            external_refs: vec![],
+            postmortem_note: Some("Fixed BGP filter".to_string()),
+            blast_radius: None,
+            created_at_ns: 100,
+            updated_at_ns: 200,
+            resolved_at_ns: None,
+            timeline: vec![IncidentTimelineEvent {
+                event_id: "ev-v6-1".to_string(),
+                incident_id: "inc-v6-1".to_string(),
+                timestamp_ns: 100,
+                kind: IncidentEventKind::Detected,
+                actor: "netpath".to_string(),
+                message: "Outage detected".to_string(),
+                reference_id: None,
+            }],
+        };
+        store.upsert_incident(&inc).unwrap();
+        assert_eq!(store.get_incident("inc-v6-1").unwrap().unwrap().timeline.len(), 1);
+
+        let cfg = IntegrationConfig {
+            integration_id: "int-1".to_string(),
+            kind: IntegrationKind::Github,
+            name: "GH".to_string(),
+            base_url: None,
+            project_or_repo: Some("org/repo".to_string()),
+            token_or_webhook: "secret".to_string(),
+            enabled: true,
+            read_only: true,
+            last_sync_ns: None,
+            last_status: None,
+        };
+        store.save_integration(&cfg).unwrap();
+        assert_eq!(store.list_integrations().unwrap().len(), 1);
+
+        // reset_session_data wipes incidents & timeline while preserving integrations.
+        store.reset_session_data().unwrap();
+        assert!(store.list_incidents().unwrap().is_empty());
+        assert_eq!(store.list_integrations().unwrap().len(), 1);
     }
 }

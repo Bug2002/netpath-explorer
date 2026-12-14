@@ -1397,6 +1397,151 @@ pub struct LeakReportFilter {
     pub limit: Option<u32>,
 }
 
+/// Lifecycle state for a tracked network/security incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentStatus {
+    #[default]
+    Open,
+    Acknowledged,
+    Investigating,
+    Mitigated,
+    Resolved,
+}
+
+/// Event category inside an incident's chronological replay timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentEventKind {
+    Detected,
+    OutageCheck,
+    Acknowledged,
+    Note,
+    CommitLink,
+    IntegrationSync,
+    StatusChange,
+    Postmortem,
+    AlertLinked,
+    Recovered,
+}
+
+/// Single timestamped entry inside an [`IncidentRecord`]'s timeline replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentTimelineEvent {
+    pub event_id: String,
+    pub incident_id: String,
+    pub timestamp_ns: i64,
+    pub kind: IncidentEventKind,
+    pub actor: String,
+    pub message: String,
+    pub reference_id: Option<String>,
+}
+
+/// Topology-derived blast radius computed strictly from observed graph links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusSummary {
+    pub root_device_id: String,
+    pub root_label: String,
+    pub impacted_device_ids: Vec<String>,
+    pub impacted_device_names: Vec<String>,
+    pub impacted_countries: Vec<String>,
+    pub impacted_services: Vec<String>,
+}
+
+/// External commit reference linked to an incident timeline (read-only GitHub sync).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalCommitRef {
+    pub sha: String,
+    pub message: String,
+    pub author: String,
+    pub url: Option<String>,
+    pub timestamp: Option<String>,
+}
+
+/// Tracked incident record combining outages, linked alerts, blast radius, replay timeline, and postmortem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentRecord {
+    pub incident_id: String,
+    pub title: String,
+    pub summary: String,
+    pub severity: AlertSeverity,
+    pub status: IncidentStatus,
+    pub target_ip: Option<String>,
+    pub affected_device_ids: Vec<String>,
+    pub affected_flow_ids: Vec<String>,
+    pub linked_alert_ids: Vec<String>,
+    pub commit_refs: Vec<ExternalCommitRef>,
+    pub external_refs: Vec<String>,
+    pub postmortem_note: Option<String>,
+    pub blast_radius: Option<BlastRadiusSummary>,
+    pub created_at_ns: i64,
+    pub updated_at_ns: i64,
+    pub resolved_at_ns: Option<i64>,
+    pub timeline: Vec<IncidentTimelineEvent>,
+}
+
+/// Outcome classification of a dual ICMP + TCP outage check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutageHealthStatus {
+    Healthy,
+    Degraded,
+    IcmpFilteredTcpUp,
+    Unreachable,
+}
+
+/// Dual-method outage confirmation result distinguishing ICMP filtering from real outages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutageCheckResult {
+    pub target_ip: String,
+    pub tcp_port: Option<u16>,
+    pub icmp_reachable: bool,
+    pub icmp_rtt_ms: Option<f64>,
+    pub tcp_reachable: Option<bool>,
+    pub tcp_connect_ms: Option<f64>,
+    pub status: OutageHealthStatus,
+    pub diagnosis: String,
+    pub checked_at_ns: i64,
+}
+
+/// Supported explicit opt-in external incident/ChatOps integration types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationKind {
+    Github,
+    Jira,
+    Pagerduty,
+    SlackWebhook,
+    TeamsWebhook,
+}
+
+/// Operator-configured opt-in integration record (tokens/webhooks are masked in audits & UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationConfig {
+    pub integration_id: String,
+    pub kind: IntegrationKind,
+    pub name: String,
+    pub base_url: Option<String>,
+    pub project_or_repo: Option<String>,
+    pub token_or_webhook: String,
+    pub enabled: bool,
+    pub read_only: bool,
+    pub last_sync_ns: Option<i64>,
+    pub last_status: Option<String>,
+}
+
+/// Result returned from a read-only external integration sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationSyncResult {
+    pub integration_id: String,
+    pub kind: IntegrationKind,
+    pub items_fetched: usize,
+    pub summary: String,
+    pub commits: Vec<ExternalCommitRef>,
+    pub external_refs: Vec<String>,
+    pub synced_at_ns: i64,
+}
+
 /// Complete forensic drill-down payload returned for the Evidence Microscope drawer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowEvidence {
@@ -2127,5 +2272,67 @@ mod tests {
         let report_back: AnonTraceReport =
             serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
         assert_eq!(report_back, report);
+    }
+
+    #[test]
+    fn stage6_models_round_trip_cleanly() {
+        let check = OutageCheckResult {
+            target_ip: "198.51.100.1".to_string(),
+            tcp_port: Some(443),
+            icmp_reachable: false,
+            icmp_rtt_ms: None,
+            tcp_reachable: Some(true),
+            tcp_connect_ms: Some(12.5),
+            status: OutageHealthStatus::IcmpFilteredTcpUp,
+            diagnosis: "ICMP filtered; TCP reachable".to_string(),
+            checked_at_ns: 100,
+        };
+        let check_back: OutageCheckResult =
+            serde_json::from_str(&serde_json::to_string(&check).unwrap()).unwrap();
+        assert_eq!(check_back, check);
+
+        let incident = IncidentRecord {
+            incident_id: "inc-1".to_string(),
+            title: "Gateway unreachable".to_string(),
+            summary: "Dual check failed".to_string(),
+            severity: AlertSeverity::Critical,
+            status: IncidentStatus::Open,
+            target_ip: Some("192.168.1.1".to_string()),
+            affected_device_ids: vec!["ip:192.168.1.1".to_string()],
+            affected_flow_ids: vec![],
+            linked_alert_ids: vec![],
+            commit_refs: vec![ExternalCommitRef {
+                sha: "abc1234".to_string(),
+                message: "Fix BGP prefix".to_string(),
+                author: "ops".to_string(),
+                url: None,
+                timestamp: None,
+            }],
+            external_refs: vec!["PD-42".to_string()],
+            postmortem_note: None,
+            blast_radius: Some(BlastRadiusSummary {
+                root_device_id: "ip:192.168.1.1".to_string(),
+                root_label: "gw".to_string(),
+                impacted_device_ids: vec!["ip:1.1.1.1".to_string()],
+                impacted_device_names: vec!["cloudflare".to_string()],
+                impacted_countries: vec!["US".to_string()],
+                impacted_services: vec!["443/tcp".to_string()],
+            }),
+            created_at_ns: 10,
+            updated_at_ns: 20,
+            resolved_at_ns: None,
+            timeline: vec![IncidentTimelineEvent {
+                event_id: "ev-1".to_string(),
+                incident_id: "inc-1".to_string(),
+                timestamp_ns: 10,
+                kind: IncidentEventKind::Detected,
+                actor: "netpath".to_string(),
+                message: "Detected".to_string(),
+                reference_id: None,
+            }],
+        };
+        let inc_back: IncidentRecord =
+            serde_json::from_str(&serde_json::to_string(&incident).unwrap()).unwrap();
+        assert_eq!(inc_back, incident);
     }
 }
