@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -18,21 +18,44 @@ import {
   X,
 } from "lucide-react";
 import { netpathApi } from "./api/tauri";
-import { AcademyView } from "./components/AcademyView";
-import { AlertCenterView } from "./components/AlertCenterView";
 import { ConnectionsView } from "./components/ConnectionsView";
-import { DataLeakAnonView } from "./components/DataLeakAnonView";
 import { EvidenceMicroscopeDrawer } from "./components/EvidenceMicroscopeDrawer";
-import { GlobalMapView } from "./components/GlobalMapView";
-import { IncidentCenterView } from "./components/IncidentCenterView";
-import { InfrastructureExplorerView } from "./components/InfrastructureExplorerView";
-import { InventoryView } from "./components/InventoryView";
 import { LiveMonitorView } from "./components/LiveMonitorView";
 import { PacketInspectorView } from "./components/PacketInspectorView";
-import { PacketTimelineView } from "./components/PacketTimelineView";
-import { SettingsAuditView } from "./components/SettingsAuditView";
-import { TopologyDiagramView } from "./components/TopologyDiagramView";
 import { TopStatusRail } from "./components/TopStatusRail";
+
+const AcademyView = lazy(() =>
+  import("./components/AcademyView").then((m) => ({ default: m.AcademyView })),
+);
+const AlertCenterView = lazy(() =>
+  import("./components/AlertCenterView").then((m) => ({ default: m.AlertCenterView })),
+);
+const DataLeakAnonView = lazy(() =>
+  import("./components/DataLeakAnonView").then((m) => ({ default: m.DataLeakAnonView })),
+);
+const GlobalMapView = lazy(() =>
+  import("./components/GlobalMapView").then((m) => ({ default: m.GlobalMapView })),
+);
+const IncidentCenterView = lazy(() =>
+  import("./components/IncidentCenterView").then((m) => ({ default: m.IncidentCenterView })),
+);
+const InfrastructureExplorerView = lazy(() =>
+  import("./components/InfrastructureExplorerView").then((m) => ({
+    default: m.InfrastructureExplorerView,
+  })),
+);
+const InventoryView = lazy(() =>
+  import("./components/InventoryView").then((m) => ({ default: m.InventoryView })),
+);
+const PacketTimelineView = lazy(() =>
+  import("./components/PacketTimelineView").then((m) => ({ default: m.PacketTimelineView })),
+);
+const SettingsAuditView = lazy(() =>
+  import("./components/SettingsAuditView").then((m) => ({ default: m.SettingsAuditView })),
+);
+const TopologyDiagramView = lazy(() =>
+  import("./components/TopologyDiagramView").then((m) => ({ default: m.TopologyDiagramView })),
+);
 import type {
   AdapterCaptureConfig,
   AdapterInfo,
@@ -883,6 +906,13 @@ export function App() {
         </nav>
 
         <main className="flex-1 overflow-y-auto p-4">
+          <Suspense
+            fallback={
+              <div className="flex h-48 items-center justify-center text-xs text-slate-400">
+                Loading view...
+              </div>
+            }
+          >
           {activeTab === "monitor" && (
             <LiveMonitorView
               snapshot={snapshot}
@@ -1078,6 +1108,7 @@ export function App() {
               onResetSessionData={handleResetData}
             />
           )}
+          </Suspense>
         </main>
       </div>
 

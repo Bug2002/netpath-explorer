@@ -876,6 +876,20 @@ export interface SimulationRunResult {
   quiz: QuizQuestion;
 }
 
+export interface StorageHealthReport {
+  schema_version: number;
+  integrity_ok: boolean;
+  integrity_message: string;
+  db_size_bytes: number;
+  wal_size_bytes: number;
+  session_count: number;
+  flow_count: number;
+  packet_count: number;
+  alert_count: number;
+  incident_count: number;
+  inventory_count: number;
+}
+
 export interface GeoRecord {
   ip: string;
   lat: number | null;

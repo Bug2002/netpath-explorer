@@ -47,6 +47,7 @@ import type {
   SnmpPollResult,
   SnmpTargetConfig,
   SocketSnapshot,
+  StorageHealthReport,
   SubmarineCable,
   TopologyGraph,
 } from "../types/netpath";
@@ -359,6 +360,14 @@ export const netpathApi = {
 
   runSimulationScenario(scenarioId: string): Promise<SimulationRunResult> {
     return invoke<SimulationRunResult>("run_simulation_scenario", { scenarioId });
+  },
+
+  checkStorageHealth(): Promise<StorageHealthReport> {
+    return invoke<StorageHealthReport>("check_storage_health");
+  },
+
+  optimizeDatabase(): Promise<StorageHealthReport> {
+    return invoke<StorageHealthReport>("optimize_database");
   },
 
   onCaptureStats(handler: (ev: CaptureStatsEvent) => void): Promise<UnlistenFn> {

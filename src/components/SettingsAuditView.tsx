@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, Globe, RefreshCw, Save, Shield, Trash2 } from "lucide-react";
+import { Database, FolderOpen, Globe, RefreshCw, Save, Shield, Trash2 } from "lucide-react";
+import { netpathApi } from "../api/tauri";
 import type {
   AdapterCaptureConfig,
   AdapterInfo,
   AppSettings,
   AuditLogEntry,
   PrivacyMode,
+  StorageHealthReport,
 } from "../types/netpath";
 import { formatDateTimeNs, linkTypeLabel } from "../utils/format";
 
@@ -36,6 +38,9 @@ export function SettingsAuditView({
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [auditSearch, setAuditSearch] = useState("");
+  const [dbHealth, setDbHealth] = useState<StorageHealthReport | null>(null);
+  const [checkingDb, setCheckingDb] = useState(false);
+  const [optimizingDb, setOptimizingDb] = useState(false);
 
   useEffect(() => {
     setDraft(settings);
@@ -639,6 +644,86 @@ export function SettingsAuditView({
             </div>
           </label>
         </div>
+      </section>
+
+      {/* Database Health & Maintenance */}
+      <section className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
+              <Database className="h-4 w-4 text-cyan-300" />
+              Database Health &amp; Maintenance
+            </h3>
+            <p className="text-slate-400">
+              Run SQLite integrity checks or truncate WAL logs &amp; compact the database via VACUUM.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={checkingDb}
+              onClick={() => {
+                setCheckingDb(true);
+                setSaveError(null);
+                void netpathApi
+                  .checkStorageHealth()
+                  .then(setDbHealth)
+                  .catch((err) => setSaveError(String(err)))
+                  .finally(() => setCheckingDb(false));
+              }}
+              className="rounded border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+            >
+              {checkingDb ? "Checking..." : "Run Integrity Check"}
+            </button>
+            <button
+              type="button"
+              disabled={optimizingDb || isCaptureActive}
+              onClick={() => {
+                setOptimizingDb(true);
+                setSaveError(null);
+                void netpathApi
+                  .optimizeDatabase()
+                  .then((rep) => {
+                    setDbHealth(rep);
+                    setSaveMessage("Database WAL checkpointed and compacted.");
+                  })
+                  .catch((err) => setSaveError(String(err)))
+                  .finally(() => setOptimizingDb(false));
+              }}
+              className="rounded border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              {optimizingDb ? "Compacting..." : "Checkpoint & Compact DB"}
+            </button>
+          </div>
+        </div>
+        {dbHealth && (
+          <div className="grid grid-cols-2 gap-2 rounded border border-[#1E2B3A] bg-[#0B1016] p-3 font-mono-tabular text-[11px] sm:grid-cols-4">
+            <div>
+              <div className="font-sans text-[10px] text-slate-500">Integrity / Schema</div>
+              <div className={dbHealth.integrity_ok ? "text-emerald-300" : "text-rose-300"}>
+                {dbHealth.integrity_ok ? "OK" : "ISSUE"} · v{dbHealth.schema_version}
+              </div>
+            </div>
+            <div>
+              <div className="font-sans text-[10px] text-slate-500">DB / WAL Size</div>
+              <div className="text-slate-200">
+                {(dbHealth.db_size_bytes / 1024).toFixed(0)} KiB / {(dbHealth.wal_size_bytes / 1024).toFixed(0)} KiB
+              </div>
+            </div>
+            <div>
+              <div className="font-sans text-[10px] text-slate-500">Sessions / Flows / Pkts</div>
+              <div className="text-cyan-200">
+                {dbHealth.session_count} / {dbHealth.flow_count} / {dbHealth.packet_count}
+              </div>
+            </div>
+            <div>
+              <div className="font-sans text-[10px] text-slate-500">Alerts / Inc / Assets</div>
+              <div className="text-amber-200">
+                {dbHealth.alert_count} / {dbHealth.incident_count} / {dbHealth.inventory_count}
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Audit Logs */}
