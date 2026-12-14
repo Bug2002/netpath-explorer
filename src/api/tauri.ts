@@ -5,12 +5,14 @@ import type {
   AdapterInfo,
   AlertFilter,
   AlertRecord,
+  AlertSeverity,
   AlertStatus,
   AnonTraceReport,
   AnonymizerEntry,
   AnonymizerKind,
   AppSettings,
   AuditLogEntry,
+  BlastRadiusSummary,
   CaptureErrorEvent,
   CaptureSession,
   CaptureStatsEvent,
@@ -26,10 +28,16 @@ import type {
   HostBaseline,
   HostDashboardSnapshot,
   IdsImportResult,
+  IncidentEventKind,
+  IncidentRecord,
+  IncidentStatus,
+  IntegrationConfig,
+  IntegrationSyncResult,
   InventoryAsset,
   L2DiscoveryEvent,
   LanDiscoverySnapshot,
   LeakReportFilter,
+  OutageCheckResult,
   PacketDetail,
   PacketFilter,
   PacketRecord,
@@ -248,6 +256,99 @@ export const netpathApi = {
 
   listDataLeakIncidents(filter: LeakReportFilter | null = null): Promise<DataLeakIncident[]> {
     return invoke<DataLeakIncident[]>("list_data_leak_incidents", { filter });
+  },
+
+  listIncidents(): Promise<IncidentRecord[]> {
+    return invoke<IncidentRecord[]>("list_incidents");
+  },
+
+  createIncident(
+    title: string,
+    summary: string,
+    severity: AlertSeverity,
+    targetIp: string | null = null,
+    linkedAlertId: string | null = null,
+  ): Promise<IncidentRecord> {
+    return invoke<IncidentRecord>("create_incident", {
+      title,
+      summary,
+      severity,
+      targetIp,
+      linkedAlertId,
+    });
+  },
+
+  updateIncidentStatus(
+    incidentId: string,
+    status: IncidentStatus,
+    note: string | null = null,
+  ): Promise<IncidentRecord> {
+    return invoke<IncidentRecord>("update_incident_status", {
+      incidentId,
+      status,
+      note,
+    });
+  },
+
+  addIncidentNote(
+    incidentId: string,
+    message: string,
+    kind: IncidentEventKind | null = null,
+    referenceId: string | null = null,
+  ): Promise<IncidentRecord> {
+    return invoke<IncidentRecord>("add_incident_note", {
+      incidentId,
+      message,
+      kind,
+      referenceId,
+    });
+  },
+
+  saveIncidentPostmortem(
+    incidentId: string,
+    postmortemNote: string,
+  ): Promise<IncidentRecord> {
+    return invoke<IncidentRecord>("save_incident_postmortem", {
+      incidentId,
+      postmortemNote,
+    });
+  },
+
+  checkTargetOutage(
+    targetIp: string,
+    tcpPort: number | null = null,
+  ): Promise<OutageCheckResult> {
+    return invoke<OutageCheckResult>("check_target_outage", { targetIp, tcpPort });
+  },
+
+  computeBlastRadius(deviceIdOrIp: string): Promise<BlastRadiusSummary | null> {
+    return invoke<BlastRadiusSummary | null>("compute_blast_radius", { deviceIdOrIp });
+  },
+
+  saveIntegration(config: IntegrationConfig): Promise<IntegrationConfig> {
+    return invoke<IntegrationConfig>("save_integration", { config });
+  },
+
+  listIntegrations(): Promise<IntegrationConfig[]> {
+    return invoke<IntegrationConfig[]>("list_integrations");
+  },
+
+  deleteIntegration(integrationId: string): Promise<void> {
+    return invoke<void>("delete_integration", { integrationId });
+  },
+
+  syncIntegration(
+    integrationId: string,
+    incidentId: string | null = null,
+  ): Promise<IntegrationSyncResult> {
+    return invoke<IntegrationSyncResult>("sync_integration", { integrationId, incidentId });
+  },
+
+  exportIncidentWebhook(
+    integrationId: string,
+    incidentId: string,
+  ): Promise<string> {
+    return invoke<string>("export_incident_webhook", { integrationId, incidentId });
   },
 
   onCaptureStats(handler: (ev: CaptureStatsEvent) => void): Promise<UnlistenFn> {

@@ -728,6 +728,120 @@ export interface LeakReportFilter {
   limit?: number | null;
 }
 
+export type IncidentStatus =
+  | "open"
+  | "acknowledged"
+  | "investigating"
+  | "mitigated"
+  | "resolved";
+
+export type IncidentEventKind =
+  | "detected"
+  | "outage_check"
+  | "acknowledged"
+  | "note"
+  | "commit_link"
+  | "integration_sync"
+  | "status_change"
+  | "postmortem"
+  | "alert_linked"
+  | "recovered";
+
+export interface IncidentTimelineEvent {
+  event_id: string;
+  incident_id: string;
+  timestamp_ns: number;
+  kind: IncidentEventKind;
+  actor: string;
+  message: string;
+  reference_id: string | null;
+}
+
+export interface BlastRadiusSummary {
+  root_device_id: string;
+  root_label: string;
+  impacted_device_ids: string[];
+  impacted_device_names: string[];
+  impacted_countries: string[];
+  impacted_services: string[];
+}
+
+export interface ExternalCommitRef {
+  sha: string;
+  message: string;
+  author: string;
+  url: string | null;
+  timestamp: string | null;
+}
+
+export interface IncidentRecord {
+  incident_id: string;
+  title: string;
+  summary: string;
+  severity: AlertSeverity;
+  status: IncidentStatus;
+  target_ip: string | null;
+  affected_device_ids: string[];
+  affected_flow_ids: string[];
+  linked_alert_ids: string[];
+  commit_refs: ExternalCommitRef[];
+  external_refs: string[];
+  postmortem_note: string | null;
+  blast_radius: BlastRadiusSummary | null;
+  created_at_ns: number;
+  updated_at_ns: number;
+  resolved_at_ns: number | null;
+  timeline: IncidentTimelineEvent[];
+}
+
+export type OutageHealthStatus =
+  | "healthy"
+  | "degraded"
+  | "icmp_filtered_tcp_up"
+  | "unreachable";
+
+export interface OutageCheckResult {
+  target_ip: string;
+  tcp_port: number | null;
+  icmp_reachable: boolean;
+  icmp_rtt_ms: number | null;
+  tcp_reachable: boolean | null;
+  tcp_connect_ms: number | null;
+  status: OutageHealthStatus;
+  diagnosis: string;
+  checked_at_ns: number;
+}
+
+export type IntegrationKind =
+  | "github"
+  | "jira"
+  | "pagerduty"
+  | "slack_webhook"
+  | "teams_webhook";
+
+export interface IntegrationConfig {
+  integration_id: string;
+  kind: IntegrationKind;
+  name: string;
+  base_url: string | null;
+  project_or_repo: string | null;
+  token_or_webhook: string;
+  enabled: boolean;
+  read_only: boolean;
+  last_sync_ns: number | null;
+  last_status: string | null;
+}
+
+export interface IntegrationSyncResult {
+  integration_id: string;
+  kind: IntegrationKind;
+  items_fetched: number;
+  summary: string;
+  commits: ExternalCommitRef[];
+  external_refs: string[];
+  synced_at_ns: number;
+}
+
 export interface GeoRecord {
   ip: string;
   lat: number | null;

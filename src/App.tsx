@@ -12,6 +12,7 @@ import {
   Radar,
   Settings,
   ShieldAlert,
+  Siren,
   X,
 } from "lucide-react";
 import { netpathApi } from "./api/tauri";
@@ -20,6 +21,7 @@ import { ConnectionsView } from "./components/ConnectionsView";
 import { DataLeakAnonView } from "./components/DataLeakAnonView";
 import { EvidenceMicroscopeDrawer } from "./components/EvidenceMicroscopeDrawer";
 import { GlobalMapView } from "./components/GlobalMapView";
+import { IncidentCenterView } from "./components/IncidentCenterView";
 import { InfrastructureExplorerView } from "./components/InfrastructureExplorerView";
 import { InventoryView } from "./components/InventoryView";
 import { LiveMonitorView } from "./components/LiveMonitorView";
@@ -31,6 +33,7 @@ import type {
   AdapterCaptureConfig,
   AdapterInfo,
   AlertRecord,
+  AlertSeverity,
   AlertStatus,
   AnonTraceReport,
   AnonymizerEntry,
@@ -47,9 +50,13 @@ import type {
   FlowRecord,
   HostBaseline,
   HostDashboardSnapshot,
+  IncidentRecord,
+  IncidentStatus,
+  IntegrationConfig,
   InventoryAsset,
   L2DiscoveryEvent,
   LanDiscoverySnapshot,
+  OutageCheckResult,
   PacketFilter,
   PacketRecord,
   RouteTrace,
@@ -64,6 +71,7 @@ type ScreenTab =
   | "monitor"
   | "connections"
   | "alerts"
+  | "incidents"
   | "dataleak"
   | "infrastructure"
   | "inventory"
@@ -129,6 +137,12 @@ export function App() {
   const [fileAccessEvents, setFileAccessEvents] = useState<FileAccessEvent[]>([]);
   const [isImportingAnonList, setIsImportingAnonList] = useState(false);
   const [isImportingFileLog, setIsImportingFileLog] = useState(false);
+
+  const [incidents, setIncidents] = useState<IncidentRecord[]>([]);
+  const [integrations, setIntegrations] = useState<IntegrationConfig[]>([]);
+  const [lastOutageCheck, setLastOutageCheck] = useState<OutageCheckResult | null>(null);
+  const [checkingOutage, setCheckingOutage] = useState(false);
+  const [syncingIntegrationId, setSyncingIntegrationId] = useState<string | null>(null);
 
   const effectiveSessionId = selectedSessionId ?? snapshot?.session?.session_id ?? null;
 
@@ -350,7 +364,21 @@ export function App() {
     await refreshInventoryState();
     await refreshStage4State();
     await refreshStage5State();
+    await refreshStage6State();
   };
+
+  const refreshStage6State = useCallback(async () => {
+    const [incList, intList] = await Promise.all([
+      netpathApi.listIncidents().catch(() => []),
+      netpathApi.listIntegrations().catch(() => []),
+    ]);
+    setIncidents(incList);
+    setIntegrations(intList);
+  }, []);
+
+  useEffect(() => {
+    void refreshStage6State();
+  }, [refreshStage6State, activeTab]);
 
   const refreshStage5State = useCallback(async () => {
     const [incList, traceList, anonList, fileList] = await Promise.all([
@@ -647,7 +675,121 @@ export function App() {
     }
   };
 
+  const handleCreateIncident = async (
+    title: string,
+    summary: string,
+    severity: AlertSeverity,
+    targetIp: string | null,
+  ) => {
+    setBannerError(null);
+    try {
+      await netpathApi.createIncident(title, summary, severity, targetIp, null);
+      await refreshStage6State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handleUpdateIncidentStatus = async (
+    incidentId: string,
+    status: IncidentStatus,
+    note: string | null,
+  ) => {
+    setBannerError(null);
+    try {
+      await netpathApi.updateIncidentStatus(incidentId, status, note);
+      await refreshStage6State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handleAddIncidentNote = async (incidentId: string, message: string) => {
+    setBannerError(null);
+    try {
+      await netpathApi.addIncidentNote(incidentId, message, null, null);
+      await refreshStage6State();
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handleSaveIncidentPostmortem = async (incidentId: string, note: string) => {
+    setBannerError(null);
+    try {
+      await netpathApi.saveIncidentPostmortem(incidentId, note);
+      await refreshStage6State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handleCheckOutage = async (targetIp: string, tcpPort: number | null) => {
+    setCheckingOutage(true);
+    setBannerError(null);
+    try {
+      const res = await netpathApi.checkTargetOutage(targetIp, tcpPort);
+      setLastOutageCheck(res);
+      await refreshStage6State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setCheckingOutage(false);
+    }
+  };
+
+  const handleSaveIntegration = async (config: IntegrationConfig) => {
+    setBannerError(null);
+    await netpathApi.saveIntegration(config);
+    await refreshStage6State();
+    await netpathApi.listAuditLogs(200).then(setAuditLogs);
+  };
+
+  const handleDeleteIntegration = async (integrationId: string) => {
+    setBannerError(null);
+    try {
+      await netpathApi.deleteIntegration(integrationId);
+      await refreshStage6State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handleSyncIntegration = async (
+    integrationId: string,
+    incidentId: string | null,
+  ) => {
+    setSyncingIntegrationId(integrationId);
+    setBannerError(null);
+    try {
+      await netpathApi.syncIntegration(integrationId, incidentId);
+      await refreshStage6State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setSyncingIntegrationId(null);
+    }
+  };
+
+  const handleExportWebhook = async (integrationId: string, incidentId: string) => {
+    setBannerError(null);
+    try {
+      await netpathApi.exportIncidentWebhook(integrationId, incidentId);
+      await refreshStage6State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
   const openAlertCount = alerts.filter((a) => a.status === "open").length;
+  const openIncidentCount = incidents.filter((i) => i.status !== "resolved").length;
   const activeSessionHasPcap = Boolean(
     sessions.find((s) => s.session_id === effectiveSessionId)?.source_file_path,
   );
@@ -656,6 +798,7 @@ export function App() {
     { id: "monitor", label: "Live Monitor", icon: Activity },
     { id: "connections", label: "Connections", icon: Network },
     { id: "alerts", label: "Alerts", icon: ShieldAlert, badge: openAlertCount },
+    { id: "incidents", label: "Incidents", icon: Siren, badge: openIncidentCount },
     { id: "dataleak", label: "Data Leak & Anon", icon: EyeOff },
     { id: "infrastructure", label: "Infrastructure", icon: Radar },
     { id: "inventory", label: "Inventory", icon: Boxes },
@@ -785,6 +928,26 @@ export function App() {
                 setPacketFilter({ flow_id: flowId, limit: 200, offset: 0 });
                 setActiveTab("packets");
               }}
+            />
+          )}
+
+          {activeTab === "incidents" && (
+            <IncidentCenterView
+              incidents={incidents}
+              integrations={integrations}
+              lastOutageCheck={lastOutageCheck}
+              checkingOutage={checkingOutage}
+              syncingIntegrationId={syncingIntegrationId}
+              onCreateIncident={handleCreateIncident}
+              onUpdateStatus={handleUpdateIncidentStatus}
+              onAddNote={handleAddIncidentNote}
+              onSavePostmortem={handleSaveIncidentPostmortem}
+              onCheckOutage={handleCheckOutage}
+              onSaveIntegration={handleSaveIntegration}
+              onDeleteIntegration={handleDeleteIntegration}
+              onSyncIntegration={handleSyncIntegration}
+              onExportWebhook={handleExportWebhook}
+              onRefresh={refreshStage6State}
             />
           )}
 
