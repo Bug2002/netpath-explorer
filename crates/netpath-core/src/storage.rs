@@ -12,12 +12,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::correlator::CorrelatedOutput;
+use crate::detection::default_detection_rules;
 use crate::model::{
-    AdapterCaptureStats, AppSettings, ArpConflict, AuditLogEntry, CaptureMode, CaptureSession,
-    Confidence, CoreError, Device, DeviceInterface, DeviceType, Direction, DnsEvent, FlowEvidence,
-    FlowRecord, GeoRecord, HttpRequest, InventoryAsset, L2DiscoveryEvent, L2DiscoveryProtocol,
-    LinkRecord, LinkStatus, PacketRecord, PrivacyMode, ProbeProtocol, ProcessRecord, RouteHop,
-    RouteTrace, SensorHealth, SnmpPollResult, SnmpTargetConfig, TlsSession, TopologyLayer,
+    AdapterCaptureStats, AlertFilter, AlertRecord, AlertSeverity, AlertSource, AlertStatus,
+    AppSettings, ArpConflict, AuditLogEntry, CaptureMode, CaptureSession, Confidence, CoreError,
+    DetectionRule, Device, DeviceInterface, DeviceType, Direction, DnsEvent, FlowEvidence,
+    FlowRecord, GeoRecord, HostBaseline, HttpRequest, InventoryAsset, L2DiscoveryEvent,
+    L2DiscoveryProtocol, LinkRecord, LinkStatus, MitreMapping, PacketRecord, PrivacyMode,
+    ProbeProtocol, ProcessRecord, RouteHop, RouteTrace, SensorHealth, SnmpPollResult,
+    SnmpTargetConfig, TlsSession, TopologyLayer,
 };
 
 const MIN_SEGMENT_BYTES: u64 = 512;
@@ -1397,6 +1400,435 @@ impl SqliteStore {
         collect_rows(rows)
     }
 
+    /// Lists persisted DNS events (optionally filtered to a single capture session).
+    pub fn list_dns_events(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<DnsEvent>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_limit = i64::from(limit.unwrap_or(1000).min(10_000));
+        if let Some(sid) = session_id {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT dns_id, session_id, flow_id, timestamp_ns,
+                            query_name, query_type, rcode, answers_json,
+                            latency_ms, process_id, source, confidence
+                     FROM dns_events
+                     WHERE session_id = ?1
+                     ORDER BY timestamp_ns DESC
+                     LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![sid, row_limit], row_to_dns).map_err(db_err)?;
+            collect_rows(rows)
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT dns_id, session_id, flow_id, timestamp_ns,
+                            query_name, query_type, rcode, answers_json,
+                            latency_ms, process_id, source, confidence
+                     FROM dns_events
+                     ORDER BY timestamp_ns DESC
+                     LIMIT ?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![row_limit], row_to_dns).map_err(db_err)?;
+            collect_rows(rows)
+        }
+    }
+
+    /// Lists persisted TLS sessions (optionally filtered by joining `flows.session_id`).
+    pub fn list_tls_sessions(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<TlsSession>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_limit = i64::from(limit.unwrap_or(1000).min(10_000));
+        if let Some(sid) = session_id {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT t.tls_id, t.flow_id, t.timestamp_ns, t.sni,
+                            t.tls_version, t.cipher_suite, t.alpn, t.handshake_ms,
+                            t.source, t.confidence
+                     FROM tls_sessions t
+                     INNER JOIN flows f ON f.flow_id = t.flow_id
+                     WHERE f.session_id = ?1
+                     ORDER BY t.timestamp_ns DESC
+                     LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![sid, row_limit], row_to_tls).map_err(db_err)?;
+            collect_rows(rows)
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT tls_id, flow_id, timestamp_ns, sni,
+                            tls_version, cipher_suite, alpn, handshake_ms,
+                            source, confidence
+                     FROM tls_sessions
+                     ORDER BY timestamp_ns DESC
+                     LIMIT ?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![row_limit], row_to_tls).map_err(db_err)?;
+            collect_rows(rows)
+        }
+    }
+
+    /// Lists persisted HTTP requests (optionally filtered by joining `flows.session_id`).
+    pub fn list_http_requests(
+        &self,
+        session_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<HttpRequest>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_limit = i64::from(limit.unwrap_or(1000).min(10_000));
+        if let Some(sid) = session_id {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT h.http_id, h.flow_id, h.timestamp_ns, h.method,
+                            h.host, h.path, h.status_code, h.source, h.confidence
+                     FROM http_requests h
+                     INNER JOIN flows f ON f.flow_id = h.flow_id
+                     WHERE f.session_id = ?1
+                     ORDER BY h.timestamp_ns DESC
+                     LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![sid, row_limit], row_to_http).map_err(db_err)?;
+            collect_rows(rows)
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT http_id, flow_id, timestamp_ns, method,
+                            host, path, status_code, source, confidence
+                     FROM http_requests
+                     ORDER BY timestamp_ns DESC
+                     LIMIT ?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![row_limit], row_to_http).map_err(db_err)?;
+            collect_rows(rows)
+        }
+    }
+
+    /// Inserts or updates alerts deduplicated by `fingerprint`, strictly preserving existing
+    /// analyst triage `status` and `analyst_note` on conflict.
+    pub fn upsert_alerts(&self, alerts: &[AlertRecord]) -> Result<usize, CoreError> {
+        if alerts.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let mut affected = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO alerts (
+                        alert_id, session_id, fingerprint, title, description,
+                        severity, status, source, rule_id, mitre_json,
+                        confidence, src_ip, dst_ip, dst_port, protocol,
+                        process_id, process_name, flow_ids_json, packet_ids_json,
+                        dns_ids_json, conflict_ids_json, evidence_summary,
+                        analyst_note, observed_at_ns, updated_at_ns
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14, ?15,
+                        ?16, ?17, ?18, ?19,
+                        ?20, ?21, ?22,
+                        ?23, ?24, ?25
+                    )
+                    ON CONFLICT(fingerprint) DO UPDATE SET
+                        session_id = COALESCE(excluded.session_id, alerts.session_id),
+                        title = excluded.title,
+                        description = excluded.description,
+                        severity = excluded.severity,
+                        source = excluded.source,
+                        rule_id = excluded.rule_id,
+                        mitre_json = COALESCE(excluded.mitre_json, alerts.mitre_json),
+                        confidence = excluded.confidence,
+                        src_ip = COALESCE(excluded.src_ip, alerts.src_ip),
+                        dst_ip = COALESCE(excluded.dst_ip, alerts.dst_ip),
+                        dst_port = COALESCE(excluded.dst_port, alerts.dst_port),
+                        protocol = COALESCE(excluded.protocol, alerts.protocol),
+                        process_id = COALESCE(excluded.process_id, alerts.process_id),
+                        process_name = COALESCE(excluded.process_name, alerts.process_name),
+                        flow_ids_json = excluded.flow_ids_json,
+                        packet_ids_json = excluded.packet_ids_json,
+                        dns_ids_json = excluded.dns_ids_json,
+                        conflict_ids_json = excluded.conflict_ids_json,
+                        evidence_summary = excluded.evidence_summary,
+                        observed_at_ns = MAX(alerts.observed_at_ns, excluded.observed_at_ns),
+                        updated_at_ns = excluded.updated_at_ns",
+                )
+                .map_err(db_err)?;
+
+            for a in alerts {
+                let mitre_json = a
+                    .mitre
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                stmt.execute(params![
+                    a.alert_id,
+                    a.session_id,
+                    a.fingerprint,
+                    a.title,
+                    a.description,
+                    alert_severity_to_str(a.severity),
+                    alert_status_to_str(a.status),
+                    alert_source_to_str(a.source),
+                    a.rule_id,
+                    mitre_json,
+                    confidence_to_str(a.confidence),
+                    a.src_ip,
+                    a.dst_ip,
+                    a.dst_port.map(i64::from),
+                    a.protocol,
+                    a.process_id.map(i64::from),
+                    a.process_name,
+                    serde_json::to_string(&a.flow_ids)?,
+                    serde_json::to_string(&a.packet_ids)?,
+                    serde_json::to_string(&a.dns_ids)?,
+                    serde_json::to_string(&a.conflict_ids)?,
+                    a.evidence_summary,
+                    a.analyst_note,
+                    a.observed_at_ns,
+                    a.updated_at_ns,
+                ])
+                .map_err(db_err)?;
+                affected += 1;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(affected)
+    }
+
+    /// Queries persisted security alerts ordered newest-first using optional [`AlertFilter`].
+    pub fn list_alerts(&self, filter: &AlertFilter) -> Result<Vec<AlertRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+
+        if let Some(sid) = filter.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            clauses.push("(session_id = ? OR session_id IS NULL)".to_string());
+            values.push(Value::Text(sid.to_string()));
+        }
+        if let Some(sev) = filter.severity {
+            clauses.push("severity = ?".to_string());
+            values.push(Value::Text(alert_severity_to_str(sev).to_string()));
+        }
+        if let Some(st) = filter.status {
+            clauses.push("status = ?".to_string());
+            values.push(Value::Text(alert_status_to_str(st).to_string()));
+        }
+        if let Some(src) = filter.source {
+            clauses.push("source = ?".to_string());
+            values.push(Value::Text(alert_source_to_str(src).to_string()));
+        }
+        if let Some(search) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{}%", search.to_ascii_lowercase());
+            clauses.push(
+                "(LOWER(title) LIKE ? OR LOWER(description) LIKE ? OR LOWER(rule_id) LIKE ? OR LOWER(COALESCE(src_ip, '')) LIKE ? OR LOWER(COALESCE(dst_ip, '')) LIKE ? OR LOWER(COALESCE(process_name, '')) LIKE ? OR LOWER(COALESCE(mitre_json, '')) LIKE ?)".to_string(),
+            );
+            for _ in 0..7 {
+                values.push(Value::Text(pat.clone()));
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let row_limit = i64::from(filter.limit.unwrap_or(500).min(5_000));
+        values.push(Value::Integer(row_limit));
+
+        let sql = format!(
+            "SELECT alert_id, session_id, fingerprint, title, description,
+                    severity, status, source, rule_id, mitre_json,
+                    confidence, src_ip, dst_ip, dst_port, protocol,
+                    process_id, process_name, flow_ids_json, packet_ids_json,
+                    dns_ids_json, conflict_ids_json, evidence_summary,
+                    analyst_note, observed_at_ns, updated_at_ns
+             FROM alerts
+             {where_sql}
+             ORDER BY observed_at_ns DESC, rowid DESC
+             LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), row_to_alert)
+            .map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Updates an alert's analyst status and note, returning the updated [`AlertRecord`].
+    pub fn update_alert_status(
+        &self,
+        alert_id: &str,
+        status: AlertStatus,
+        analyst_note: Option<&str>,
+        updated_at_ns: i64,
+    ) -> Result<AlertRecord, CoreError> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE alerts
+                 SET status = ?1,
+                     analyst_note = ?2,
+                     updated_at_ns = ?3
+                 WHERE alert_id = ?4",
+                params![
+                    alert_status_to_str(status),
+                    analyst_note.map(str::trim).filter(|s| !s.is_empty()),
+                    updated_at_ns,
+                    alert_id
+                ],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err(CoreError::InvalidConfig(format!(
+                "Alert '{alert_id}' not found"
+            )));
+        }
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT alert_id, session_id, fingerprint, title, description,
+                        severity, status, source, rule_id, mitre_json,
+                        confidence, src_ip, dst_ip, dst_port, protocol,
+                        process_id, process_name, flow_ids_json, packet_ids_json,
+                        dns_ids_json, conflict_ids_json, evidence_summary,
+                        analyst_note, observed_at_ns, updated_at_ns
+                 FROM alerts
+                 WHERE alert_id = ?1",
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![alert_id], row_to_alert)
+            .map_err(db_err)
+    }
+
+    /// Lists built-in detection rules merged with persisted operator enable/disable overrides.
+    pub fn list_detection_rules(&self) -> Result<Vec<DetectionRule>, CoreError> {
+        let overrides = self.rule_enabled_map()?;
+        let mut rules = default_detection_rules();
+        for rule in &mut rules {
+            if let Some(&enabled) = overrides.get(&rule.rule_id) {
+                rule.enabled = enabled;
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Returns a map of persisted `rule_id -> enabled` overrides.
+    pub fn rule_enabled_map(&self) -> Result<HashMap<String, bool>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT rule_id, enabled FROM detection_rules")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let enabled: i64 = row.get(1)?;
+                Ok((id, enabled != 0))
+            })
+            .map_err(db_err)?;
+        let mut map = HashMap::new();
+        for item in rows {
+            let (id, enabled) = item.map_err(db_err)?;
+            map.insert(id, enabled);
+        }
+        Ok(map)
+    }
+
+    /// Persists an enable/disable override for a built-in rule.
+    pub fn set_rule_enabled(
+        &self,
+        rule_id: &str,
+        enabled: bool,
+        updated_at_ns: i64,
+    ) -> Result<DetectionRule, CoreError> {
+        let mut rule = default_detection_rules()
+            .into_iter()
+            .find(|r| r.rule_id == rule_id)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Unknown detection rule '{rule_id}'")))?;
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "INSERT INTO detection_rules (rule_id, enabled, updated_at_ns)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(rule_id) DO UPDATE SET
+                     enabled = excluded.enabled,
+                     updated_at_ns = excluded.updated_at_ns",
+                params![rule_id, i64::from(enabled), updated_at_ns],
+            )
+            .map_err(db_err)?;
+        }
+        rule.enabled = enabled;
+        Ok(rule)
+    }
+
+    /// Upserts learned per-host outbound traffic baselines.
+    pub fn upsert_host_baselines(&self, baselines: &[HostBaseline]) -> Result<(), CoreError> {
+        if baselines.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO host_baselines (
+                        baseline_key, host_ip, flow_count, avg_bytes_tx,
+                        max_bytes_tx, known_dst_ips_json, updated_at_ns
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ON CONFLICT(baseline_key) DO UPDATE SET
+                        flow_count = excluded.flow_count,
+                        avg_bytes_tx = excluded.avg_bytes_tx,
+                        max_bytes_tx = excluded.max_bytes_tx,
+                        known_dst_ips_json = excluded.known_dst_ips_json,
+                        updated_at_ns = excluded.updated_at_ns",
+                )
+                .map_err(db_err)?;
+            for b in baselines {
+                stmt.execute(params![
+                    b.baseline_key,
+                    b.host_ip,
+                    u64_to_i64(b.flow_count)?,
+                    b.avg_bytes_tx,
+                    u64_to_i64(b.max_bytes_tx)?,
+                    serde_json::to_string(&b.known_dst_ips)?,
+                    b.updated_at_ns,
+                ])
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists learned per-host traffic baselines ordered by `flow_count DESC`.
+    pub fn list_host_baselines(&self) -> Result<Vec<HostBaseline>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT baseline_key, host_ip, flow_count, avg_bytes_tx,
+                        max_bytes_tx, known_dst_ips_json, updated_at_ns
+                 FROM host_baselines
+                 ORDER BY flow_count DESC, updated_at_ns DESC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_host_baseline).map_err(db_err)?;
+        collect_rows(rows)
+    }
+
     /// Deletes all captured/imported session telemetry while preserving settings and audit logs.
     pub fn reset_session_data(&self) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
@@ -1404,7 +1836,9 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         tx.execute_batch(
-            "DELETE FROM l2_discoveries;
+            "DELETE FROM alerts;
+             DELETE FROM host_baselines;
+             DELETE FROM l2_discoveries;
              DELETE FROM device_interfaces;
              UPDATE snmp_targets SET last_device_json = NULL, last_status = NULL;
              DELETE FROM links;
@@ -1968,6 +2402,60 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), CoreError> {
              CREATE INDEX IF NOT EXISTS idx_dev_ifaces_mac ON device_interfaces(mac_address);
 
              PRAGMA user_version = 3;",
+        )
+        .map_err(db_err)?;
+    }
+
+    if schema_version < 4 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS alerts (
+                 alert_id TEXT PRIMARY KEY,
+                 session_id TEXT,
+                 fingerprint TEXT NOT NULL UNIQUE,
+                 title TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 severity TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 rule_id TEXT NOT NULL,
+                 mitre_json TEXT,
+                 confidence TEXT NOT NULL,
+                 src_ip TEXT,
+                 dst_ip TEXT,
+                 dst_port INTEGER,
+                 protocol TEXT,
+                 process_id INTEGER,
+                 process_name TEXT,
+                 flow_ids_json TEXT NOT NULL,
+                 packet_ids_json TEXT NOT NULL,
+                 dns_ids_json TEXT NOT NULL,
+                 conflict_ids_json TEXT NOT NULL,
+                 evidence_summary TEXT NOT NULL,
+                 analyst_note TEXT,
+                 observed_at_ns INTEGER NOT NULL,
+                 updated_at_ns INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS detection_rules (
+                 rule_id TEXT PRIMARY KEY,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 updated_at_ns INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS host_baselines (
+                 baseline_key TEXT PRIMARY KEY,
+                 host_ip TEXT NOT NULL,
+                 flow_count INTEGER NOT NULL,
+                 avg_bytes_tx REAL NOT NULL,
+                 max_bytes_tx INTEGER NOT NULL,
+                 known_dst_ips_json TEXT NOT NULL,
+                 updated_at_ns INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_alerts_status_sev_ts ON alerts(status, severity, observed_at_ns DESC);
+             CREATE INDEX IF NOT EXISTS idx_alerts_session ON alerts(session_id);
+
+             PRAGMA user_version = 4;",
         )
         .map_err(db_err)?;
     }
@@ -2844,6 +3332,144 @@ fn parse_privacy_mode(s: &str) -> rusqlite::Result<PrivacyMode> {
             format!("unknown privacy_mode: {s}"),
         ))),
     }
+}
+
+fn alert_severity_to_str(sev: AlertSeverity) -> &'static str {
+    match sev {
+        AlertSeverity::Info => "info",
+        AlertSeverity::Low => "low",
+        AlertSeverity::Medium => "medium",
+        AlertSeverity::High => "high",
+        AlertSeverity::Critical => "critical",
+    }
+}
+
+fn parse_alert_severity(s: &str) -> rusqlite::Result<AlertSeverity> {
+    match s {
+        "info" => Ok(AlertSeverity::Info),
+        "low" => Ok(AlertSeverity::Low),
+        "medium" => Ok(AlertSeverity::Medium),
+        "high" => Ok(AlertSeverity::High),
+        "critical" => Ok(AlertSeverity::Critical),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown alert severity: {s}"),
+        ))),
+    }
+}
+
+fn alert_status_to_str(st: AlertStatus) -> &'static str {
+    match st {
+        AlertStatus::Open => "open",
+        AlertStatus::Confirmed => "confirmed",
+        AlertStatus::Benign => "benign",
+        AlertStatus::Resolved => "resolved",
+    }
+}
+
+fn parse_alert_status(s: &str) -> rusqlite::Result<AlertStatus> {
+    match s {
+        "open" => Ok(AlertStatus::Open),
+        "confirmed" => Ok(AlertStatus::Confirmed),
+        "benign" => Ok(AlertStatus::Benign),
+        "resolved" => Ok(AlertStatus::Resolved),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown alert status: {s}"),
+        ))),
+    }
+}
+
+fn alert_source_to_str(src: AlertSource) -> &'static str {
+    match src {
+        AlertSource::NativeRule => "native_rule",
+        AlertSource::Behavioral => "behavioral",
+        AlertSource::Sysmon => "sysmon",
+        AlertSource::Suricata => "suricata",
+        AlertSource::Zeek => "zeek",
+    }
+}
+
+fn parse_alert_source(s: &str) -> rusqlite::Result<AlertSource> {
+    match s {
+        "native_rule" => Ok(AlertSource::NativeRule),
+        "behavioral" => Ok(AlertSource::Behavioral),
+        "sysmon" => Ok(AlertSource::Sysmon),
+        "suricata" => Ok(AlertSource::Suricata),
+        "zeek" => Ok(AlertSource::Zeek),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown alert source: {s}"),
+        ))),
+    }
+}
+
+fn row_to_alert(row: &Row<'_>) -> rusqlite::Result<AlertRecord> {
+    let sev_str: String = row.get(5)?;
+    let status_str: String = row.get(6)?;
+    let src_str: String = row.get(7)?;
+    let mitre_json: Option<String> = row.get(9)?;
+    let conf_str: String = row.get(10)?;
+    let flow_ids_json: String = row.get(17)?;
+    let packet_ids_json: String = row.get(18)?;
+    let dns_ids_json: String = row.get(19)?;
+    let conflict_ids_json: String = row.get(20)?;
+
+    let mitre: Option<MitreMapping> = mitre_json
+        .map(|s| serde_json::from_str(&s))
+        .transpose()
+        .map_err(from_sql_other)?;
+    let flow_ids: Vec<String> = serde_json::from_str(&flow_ids_json).map_err(from_sql_other)?;
+    let packet_ids: Vec<String> = serde_json::from_str(&packet_ids_json).map_err(from_sql_other)?;
+    let dns_ids: Vec<String> = serde_json::from_str(&dns_ids_json).map_err(from_sql_other)?;
+    let conflict_ids: Vec<String> =
+        serde_json::from_str(&conflict_ids_json).map_err(from_sql_other)?;
+    let dst_port_i64: Option<i64> = row.get(13)?;
+    let pid_i64: Option<i64> = row.get(15)?;
+
+    Ok(AlertRecord {
+        alert_id: row.get(0)?,
+        session_id: row.get(1)?,
+        fingerprint: row.get(2)?,
+        title: row.get(3)?,
+        description: row.get(4)?,
+        severity: parse_alert_severity(&sev_str)?,
+        status: parse_alert_status(&status_str)?,
+        source: parse_alert_source(&src_str)?,
+        rule_id: row.get(8)?,
+        mitre,
+        confidence: parse_confidence(&conf_str)?,
+        src_ip: row.get(11)?,
+        dst_ip: row.get(12)?,
+        dst_port: dst_port_i64.and_then(|v| u16::try_from(v).ok()),
+        protocol: row.get(14)?,
+        process_id: pid_i64.and_then(|v| u32::try_from(v).ok()),
+        process_name: row.get(16)?,
+        flow_ids,
+        packet_ids,
+        dns_ids,
+        conflict_ids,
+        evidence_summary: row.get(21)?,
+        analyst_note: row.get(22)?,
+        observed_at_ns: row.get(23)?,
+        updated_at_ns: row.get(24)?,
+    })
+}
+
+fn row_to_host_baseline(row: &Row<'_>) -> rusqlite::Result<HostBaseline> {
+    let flow_count_i64: i64 = row.get(2)?;
+    let max_bytes_i64: i64 = row.get(4)?;
+    let known_json: String = row.get(5)?;
+    let known_dst_ips: Vec<String> = serde_json::from_str(&known_json).map_err(from_sql_other)?;
+    Ok(HostBaseline {
+        baseline_key: row.get(0)?,
+        host_ip: row.get(1)?,
+        flow_count: u64::try_from(flow_count_i64).unwrap_or(0),
+        avg_bytes_tx: row.get(3)?,
+        max_bytes_tx: u64::try_from(max_bytes_i64).unwrap_or(0),
+        known_dst_ips,
+        updated_at_ns: row.get(6)?,
+    })
 }
 
 fn direction_to_str(dir: Direction) -> &'static str {
@@ -4251,7 +4877,7 @@ mod tests {
         {
             let conn = store.lock_conn().unwrap();
             let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 3);
+            assert!(ver >= 3);
         }
 
         // Stage 1/2 rows survive intact.
@@ -4360,6 +4986,98 @@ mod tests {
         assert_eq!(store.list_inventory_assets().unwrap().len(), 1);
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_v4_migration_preserves_v3_data_and_persists_alerts_rules_baselines() {
+        let dir = std::env::temp_dir().join(format!("netpath-v4-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("netpath.db");
+
+        {
+            let store = SqliteStore::open(&db_path).unwrap();
+            {
+                let conn = store.lock_conn().unwrap();
+                let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+                assert_eq!(ver, 4);
+            }
+            let rule = store
+                .set_rule_enabled("nx-port-scan", false, 100)
+                .unwrap();
+            assert!(!rule.enabled);
+
+            let alert = AlertRecord {
+                alert_id: "al-v4-1".to_string(),
+                session_id: Some("sess-1".to_string()),
+                fingerprint: "fp-v4-1".to_string(),
+                title: "Test Alert".to_string(),
+                description: "Initial alert".to_string(),
+                severity: AlertSeverity::High,
+                status: AlertStatus::Open,
+                source: AlertSource::NativeRule,
+                rule_id: "nx-arp-mac-flip".to_string(),
+                mitre: Some(MitreMapping {
+                    tactic: "Credential Access".to_string(),
+                    technique_id: "T1557.002".to_string(),
+                    technique_name: "ARP Cache Poisoning".to_string(),
+                }),
+                confidence: Confidence::Verified,
+                src_ip: Some("192.168.1.1".to_string()),
+                dst_ip: None,
+                dst_port: None,
+                protocol: Some("ARP".to_string()),
+                process_id: None,
+                process_name: None,
+                flow_ids: vec!["f-1".to_string()],
+                packet_ids: vec![],
+                dns_ids: vec![],
+                conflict_ids: vec!["c-1".to_string()],
+                evidence_summary: "ev".to_string(),
+                analyst_note: None,
+                observed_at_ns: 1_000,
+                updated_at_ns: 1_000,
+            };
+            store.upsert_alerts(std::slice::from_ref(&alert)).unwrap();
+
+            let triaged = store
+                .update_alert_status("al-v4-1", AlertStatus::Benign, Some("Planned failover"), 2_000)
+                .unwrap();
+            assert_eq!(triaged.status, AlertStatus::Benign);
+            assert_eq!(triaged.analyst_note.as_deref(), Some("Planned failover"));
+
+            // Re-upserting the same fingerprint must preserve analyst status and note.
+            let mut updated_alert = alert.clone();
+            updated_alert.alert_id = "al-v4-new".to_string();
+            updated_alert.observed_at_ns = 3_000;
+            store.upsert_alerts(&[updated_alert]).unwrap();
+            let listed = store.list_alerts(&AlertFilter::default()).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].status, AlertStatus::Benign);
+            assert_eq!(listed[0].analyst_note.as_deref(), Some("Planned failover"));
+            assert_eq!(listed[0].observed_at_ns, 3_000);
+
+            store
+                .upsert_host_baselines(&[HostBaseline {
+                    baseline_key: "10.0.0.5".to_string(),
+                    host_ip: "10.0.0.5".to_string(),
+                    flow_count: 4,
+                    avg_bytes_tx: 512.0,
+                    max_bytes_tx: 1024,
+                    known_dst_ips: vec!["1.1.1.1".to_string()],
+                    updated_at_ns: 4_000,
+                }])
+                .unwrap();
+            assert_eq!(store.list_host_baselines().unwrap().len(), 1);
+
+            // reset_session_data clears alerts & baselines while preserving rule overrides.
+            store.reset_session_data().unwrap();
+            assert!(store.list_alerts(&AlertFilter::default()).unwrap().is_empty());
+            assert!(store.list_host_baselines().unwrap().is_empty());
+            let rules = store.list_detection_rules().unwrap();
+            assert!(!rules.iter().find(|r| r.rule_id == "nx-port-scan").unwrap().enabled);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
