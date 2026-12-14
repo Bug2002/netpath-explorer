@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 
 use netpath_core::{
-    AdapterCaptureConfig, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AppSettings,
-    AuditLogEntry, CaptureSession, CoreError, DetectionRule, DeviceInterface,
-    ExternalIdsAvailability, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, HostBaseline,
-    IdsImportResult, InventoryAsset, L2DiscoveryEvent, LanDiscoverySnapshot, PacketFilter,
-    PacketRecord, RouteTrace, SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SubmarineCable,
-    TopologyGraph,
+    AdapterCaptureConfig, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AnonTraceReport,
+    AnonymizerEntry, AnonymizerKind, AppSettings, AuditLogEntry, CaptureSession, CoreError,
+    DataLeakIncident, DetectionRule, DeviceInterface, ExternalIdsAvailability, FileAccessEvent,
+    FlowEvidence, FlowFilter, FlowRecord, GeoRecord, HostBaseline, IdsImportResult, InventoryAsset,
+    L2DiscoveryEvent, LanDiscoverySnapshot, LeakReportFilter, PacketFilter, PacketRecord,
+    RouteTrace, SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SubmarineCable, TopologyGraph,
 };
 use tauri::{AppHandle, State};
 
@@ -387,4 +387,58 @@ pub async fn list_host_baselines(
 ) -> Result<Vec<HostBaseline>, String> {
     let st = state.inner().clone();
     run_blocking(move || st.list_host_baselines()).await
+}
+
+#[tauri::command]
+pub async fn import_anonymizer_list(
+    state: State<'_, AppState>,
+    path: String,
+    default_kind: Option<AnonymizerKind>,
+) -> Result<Vec<AnonymizerEntry>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.import_anonymizer_list(&PathBuf::from(path), default_kind)).await
+}
+
+#[tauri::command]
+pub async fn list_anonymizer_entries(
+    state: State<'_, AppState>,
+) -> Result<Vec<AnonymizerEntry>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_anonymizer_entries()).await
+}
+
+#[tauri::command]
+pub async fn import_file_access_log(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<FileAccessEvent>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.import_file_access_log(&PathBuf::from(path))).await
+}
+
+#[tauri::command]
+pub async fn list_file_access_events(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<FileAccessEvent>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_file_access_events(limit)).await
+}
+
+#[tauri::command]
+pub async fn list_anon_traces(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<Vec<AnonTraceReport>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_anon_traces(session_id.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn list_data_leak_incidents(
+    state: State<'_, AppState>,
+    filter: Option<LeakReportFilter>,
+) -> Result<Vec<DataLeakIncident>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_data_leak_incidents(filter)).await
 }

@@ -11,26 +11,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netpath_core::{
-    build_topology_graph, capture_dir_stats, detect_external_ids_availability, detect_tshark_path,
-    detect_trace_divergence, discover_lan_state, dissect_frame, enrich_online_rdap_ripestat,
-    evaluate_arp_conflict, evaluate_detection, evaluate_sysmon_event, import_pcap_file,
+    build_anon_traces, build_data_leak_incidents, build_topology_graph, capture_dir_stats,
+    detect_external_ids_availability, detect_tshark_path, detect_trace_divergence,
+    discover_lan_state, dissect_frame, enrich_online_rdap_ripestat, evaluate_arp_conflict,
+    evaluate_detection, evaluate_sysmon_event, import_pcap_file,
     inspect_packet_with_tshark_with_override, is_public_routable, list_local_ips_and_macs,
-    parse_inventory_file, parse_suricata_eve_file, parse_zeek_log_file, poll_interface_counters,
+    parse_anonymizer_list_file, parse_file_access_log, parse_inventory_file,
+    parse_suricata_eve_file, parse_zeek_log_file, poll_interface_counters,
     poll_snmp_target as core_poll_snmp_target, poll_sockets_and_processes,
     query_ripe_atlas_for_target, read_packet_bytes, run_suricata_on_pcap, run_zeek_on_pcap,
     sanitize_frame_for_disk, server_perform_handshake, strip_windows_verbatim_prefix,
     submarine_cables, traceroute_target, write_frame, zeroize_string, AdapterCaptureConfig,
-    AdapterCaptureStats, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AppSettings,
-    ArpConflictTracker, AuditLogEntry, CaptureMode, CaptureSession, Confidence, CoreError,
-    DecodedLayers, DetectionInput, DetectionRule, DeviceInterface, EnrichmentEngine,
-    ExternalIdsAvailability, FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord, GeoRecord,
-    HostBaseline, IdsImportResult, InterfaceThroughput, InventoryAsset, L2DiscoveryEvent,
-    LanDiscoverySnapshot, LayerField, LinkType, PacketFilter, PacketReadResult, PacketRecord,
-    PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord, ProcessTalker, ProtocolLayer,
-    RemoteTalker, RouteTrace, SensorHealth, SnmpPollResult, SnmpTargetConfig, SocketSnapshot,
-    SqliteStore, SubmarineCable, SysmonEvent, SysmonEventKind, ThroughputBucket,
-    TopologyBuildInput, TopologyGraph, TracerouteConfig, RULE_ARP_MAC_FLIP,
-    RULE_SYSMON_CORRELATION,
+    AdapterCaptureStats, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AnonTraceReport,
+    AnonymizerEntry, AnonymizerKind, AppSettings, ArpConflictTracker, AuditLogEntry, CaptureMode,
+    CaptureSession, Confidence, CoreError, DataLeakIncident, DecodedLayers, DetectionInput,
+    DetectionRule, DeviceInterface, EnrichmentEngine, ExternalIdsAvailability, FileAccessEvent,
+    FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, HostBaseline, IdsImportResult,
+    InterfaceThroughput, InventoryAsset, L2DiscoveryEvent, LanDiscoverySnapshot, LayerField,
+    LeakReportFilter, LinkType, PacketFilter, PacketReadResult, PacketRecord, PcapngRingWriter,
+    PipeControl, PipeEvent, ProcessRecord, ProcessTalker, ProtocolLayer, RemoteTalker, RouteTrace,
+    SensorHealth, SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SqliteStore, Stage5Input,
+    SubmarineCable, SysmonEvent, SysmonEventKind, ThroughputBucket, TopologyBuildInput,
+    TopologyGraph, TracerouteConfig, RULE_ARP_MAC_FLIP, RULE_SYSMON_CORRELATION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -2448,6 +2450,133 @@ impl AppState {
     pub fn list_host_baselines(&self) -> Result<Vec<HostBaseline>, CoreError> {
         self.inner.store.list_host_baselines()
     }
+
+    /// Imports an offline Tor exit / VPN / proxy IP or CIDR list into SQLite.
+    pub fn import_anonymizer_list(
+        &self,
+        path: &Path,
+        default_kind: Option<AnonymizerKind>,
+    ) -> Result<Vec<AnonymizerEntry>, CoreError> {
+        let entries = parse_anonymizer_list_file(path, default_kind)?;
+        self.inner.store.replace_anonymizer_entries(&entries)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "anonymizer_list_import".to_string(),
+            details_json: serde_json::json!({
+                "path": path.to_string_lossy(),
+                "entries_imported": entries.len(),
+            }),
+        })?;
+        Ok(entries)
+    }
+
+    /// Lists imported anonymizer / Tor exit / VPN list entries.
+    pub fn list_anonymizer_entries(&self) -> Result<Vec<AnonymizerEntry>, CoreError> {
+        self.inner.store.list_anonymizer_entries()
+    }
+
+    /// Imports local CSV/JSON file-access / Sysmon Event 11 metadata events.
+    pub fn import_file_access_log(&self, path: &Path) -> Result<Vec<FileAccessEvent>, CoreError> {
+        let events = parse_file_access_log(path)?;
+        self.inner.store.append_file_access_events(&events)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "file_access_import".to_string(),
+            details_json: serde_json::json!({
+                "path": path.to_string_lossy(),
+                "events_imported": events.len(),
+            }),
+        })?;
+        Ok(events)
+    }
+
+    /// Lists imported file-access metadata events.
+    pub fn list_file_access_events(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<Vec<FileAccessEvent>, CoreError> {
+        self.inner.store.list_file_access_events(limit)
+    }
+
+    /// Computes multi-hop ANON TRACE visibility reports (never claims false deanonymization).
+    pub fn list_anon_traces(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<AnonTraceReport>, CoreError> {
+        let flows = self.inner.store.list_flows(
+            session_id,
+            &FlowFilter {
+                limit: Some(5_000),
+                ..Default::default()
+            },
+        )?;
+        let dns_events = self.inner.store.list_dns_events(session_id, Some(5_000))?;
+        let processes = self.inner.store.list_processes(session_id)?;
+        let geo_by_ip: HashMap<String, GeoRecord> = self
+            .inner
+            .store
+            .list_geo_records()?
+            .into_iter()
+            .map(|g| (g.ip.clone(), g))
+            .collect();
+        let baselines = self.inner.store.list_host_baselines()?;
+        let anonymizer_entries = self.inner.store.list_anonymizer_entries()?;
+        let file_events = self.inner.store.list_file_access_events(Some(2_000))?;
+
+        Ok(build_anon_traces(&Stage5Input {
+            flows: &flows,
+            dns_events: &dns_events,
+            processes: &processes,
+            geo_by_ip: &geo_by_ip,
+            baselines: &baselines,
+            anonymizer_entries: &anonymizer_entries,
+            file_events: &file_events,
+        }))
+    }
+
+    /// Computes ranked data-leak / large outbound transfer incidents correlated with file metadata.
+    pub fn list_data_leak_incidents(
+        &self,
+        filter: Option<LeakReportFilter>,
+    ) -> Result<Vec<DataLeakIncident>, CoreError> {
+        let sid = filter.as_ref().and_then(|f| f.session_id.as_deref());
+        let flows = self.inner.store.list_flows(
+            sid,
+            &FlowFilter {
+                limit: Some(5_000),
+                ..Default::default()
+            },
+        )?;
+        let dns_events = self.inner.store.list_dns_events(sid, Some(5_000))?;
+        let processes = self.inner.store.list_processes(sid)?;
+        let geo_by_ip: HashMap<String, GeoRecord> = self
+            .inner
+            .store
+            .list_geo_records()?
+            .into_iter()
+            .map(|g| (g.ip.clone(), g))
+            .collect();
+        let baselines = self.inner.store.list_host_baselines()?;
+        let anonymizer_entries = self.inner.store.list_anonymizer_entries()?;
+        let file_events = self.inner.store.list_file_access_events(Some(2_000))?;
+
+        Ok(build_data_leak_incidents(
+            &Stage5Input {
+                flows: &flows,
+                dns_events: &dns_events,
+                processes: &processes,
+                geo_by_ip: &geo_by_ip,
+                baselines: &baselines,
+                anonymizer_entries: &anonymizer_entries,
+                file_events: &file_events,
+            },
+            filter.as_ref(),
+        ))
+    }
 }
 
 fn detect_ids_log_format(path: &Path) -> String {
@@ -4071,5 +4200,122 @@ mod tests {
         assert!(audits.iter().any(|a| a.action == "detection_scan"));
         assert!(audits.iter().any(|a| a.action == "alert_status_updated"));
         assert!(audits.iter().any(|a| a.action == "ids_log_import"));
+    }
+
+    #[test]
+    fn stage5_anon_trace_tor_list_and_file_correlation_workflow() {
+        let tmp = TempDirGuard::new("netpath_tauri_stage5");
+        let state = AppState::new_in_temp_dir(tmp.path()).expect("open state");
+
+        let sess_id = Uuid::new_v4().to_string();
+        let sess = CaptureSession {
+            session_id: sess_id.clone(),
+            mode: CaptureMode::PcapImport,
+            adapters: vec![],
+            privacy_mode: netpath_core::PrivacyMode::MetadataFirst,
+            source_file_path: None,
+            source_file_sha256: None,
+            source_file_len: None,
+            started_at_ns: 1_000,
+            ended_at_ns: Some(2_000),
+        };
+        state.inner.store.upsert_session(&sess).unwrap();
+
+        let flow = FlowRecord {
+            flow_id: "flow-s5-tor".to_string(),
+            session_id: sess_id.clone(),
+            interface_name: "Ethernet".to_string(),
+            protocol: "TCP".to_string(),
+            src_ip: "10.0.0.5".to_string(),
+            dst_ip: "198.51.100.77".to_string(),
+            src_port: 54000,
+            dst_port: 443,
+            start_ns: 10_000_000_000,
+            end_ns: 12_000_000_000,
+            bytes_tx: 500_000,
+            bytes_rx: 2_000,
+            packet_count: 20,
+            retransmits: 0,
+            handshake_rtt_ms: None,
+            tcp_state: None,
+            process_id: Some(3333),
+            process_name: Some("curl.exe".to_string()),
+            attribution_source: Some("iphelper".to_string()),
+            attribution_confidence: Confidence::Exact,
+            dns_event_id: None,
+            dns_confidence: None,
+            tls_sni: None,
+        };
+        let pkt = PacketRecord {
+            packet_id: "pkt-s5-1".to_string(),
+            session_id: sess_id.clone(),
+            flow_id: Some(flow.flow_id.clone()),
+            pcap_file: "s5.pcap".to_string(),
+            pcap_packet_index: 0,
+            raw_evicted: false,
+            timestamp_ns: 10_000_000_000,
+            interface_name: "Ethernet".to_string(),
+            direction: netpath_core::Direction::Egress,
+            src_mac: None,
+            dst_mac: None,
+            src_ip: Some(flow.src_ip.clone()),
+            dst_ip: Some(flow.dst_ip.clone()),
+            src_port: Some(flow.src_port),
+            dst_port: Some(flow.dst_port),
+            l4_protocol: "TCP".to_string(),
+            app_protocol: None,
+            orig_len: 100,
+            captured_in_ram_len: 100,
+            stored_len: 54,
+            tcp_flags: None,
+            seq_num: None,
+            ack_num: None,
+            payload_sha256: None,
+            summary: "TLS".to_string(),
+            source: "pcap_import".to_string(),
+            confidence: Confidence::Exact,
+        };
+        state
+            .inner
+            .store
+            .flush_batch(
+                &[netpath_core::CorrelatedOutput {
+                    packet: pkt,
+                    flow: Some(flow),
+                    dns_event: None,
+                    tls_session: None,
+                    http_request: None,
+                    l2_discovery: None,
+                }],
+                &[],
+            )
+            .unwrap();
+
+        let tor_list = tmp.path().join("tor.txt");
+        fs::write(&tor_list, "ExitAddress 198.51.100.77 2026-12-14\n").unwrap();
+        assert_eq!(state.import_anonymizer_list(&tor_list, None).unwrap().len(), 1);
+
+        let file_log = tmp.path().join("files.csv");
+        fs::write(
+            &file_log,
+            "timestamp_ns,pid,process_name,file_path,action,size_bytes,sha256\n\
+             9500000000,3333,curl.exe,C:\\Data\\dump.tar,read,490000,ffeedd\n",
+        )
+        .unwrap();
+        assert_eq!(state.import_file_access_log(&file_log).unwrap().len(), 1);
+
+        let traces = state.list_anon_traces(Some(&sess_id)).unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].detected_kind, AnonymizerKind::TorExit);
+        assert!(traces[0].hops.iter().any(|h| h.is_opaque));
+
+        let incidents = state.list_data_leak_incidents(None).unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_eq!(incidents[0].correlated_files.len(), 1);
+        assert_eq!(incidents[0].anonymizer_kind, AnonymizerKind::TorExit);
+
+        let audits = state.list_audit_logs(None).unwrap();
+        assert!(audits.iter().any(|a| a.action == "anonymizer_list_import"));
+        assert!(audits.iter().any(|a| a.action == "file_access_import"));
     }
 }
