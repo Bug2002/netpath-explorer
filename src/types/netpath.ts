@@ -619,6 +619,115 @@ export interface IdsImportResult {
   alerts: AlertRecord[];
 }
 
+export type AnonymizerKind =
+  | "none"
+  | "vpn"
+  | "tor_exit"
+  | "proxy"
+  | "datacenter"
+  | "cloud_storage"
+  | "unknown";
+
+export interface AnonymizerEntry {
+  entry_key: string;
+  ip_or_cidr: string;
+  kind: AnonymizerKind;
+  label: string | null;
+  source: string;
+  imported_at_ns: number;
+}
+
+export type AnonHopRole =
+  | "local_endpoint"
+  | "virtual_tunnel"
+  | "outer_relay"
+  | "inferred_relay"
+  | "opaque_boundary"
+  | "final_destination";
+
+export interface AnonTraceHop {
+  role: AnonHopRole;
+  label: string;
+  ip: string | null;
+  port: number | null;
+  protocol: string | null;
+  provider: string | null;
+  asn: number | null;
+  as_org: string | null;
+  interface_name: string | null;
+  confidence: Confidence;
+  evidence_note: string;
+  is_opaque: boolean;
+}
+
+export interface FileAccessEvent {
+  event_id: string;
+  timestamp_ns: number;
+  pid: number | null;
+  process_name: string | null;
+  file_path: string;
+  action: string;
+  size_bytes: number | null;
+  sha256: string | null;
+  source: string;
+}
+
+export interface AnonTraceReport {
+  flow_id: string;
+  session_id: string;
+  detected_kind: AnonymizerKind;
+  tunnel_protocol: string | null;
+  virtual_adapter: string | null;
+  last_observed_host: string;
+  inferred_relay: string | null;
+  final_visible_destination: string | null;
+  outer_flow_id: string | null;
+  bytes_tx: number;
+  bytes_rx: number;
+  process_id: number | null;
+  process_name: string | null;
+  file_events: FileAccessEvent[];
+  unknowns: string[];
+  confidence: Confidence;
+  hops: AnonTraceHop[];
+  observed_at_ns: number;
+}
+
+export interface DataLeakIncident {
+  incident_id: string;
+  session_id: string;
+  flow_id: string;
+  title: string;
+  risk_level: AlertSeverity;
+  src_ip: string;
+  dst_ip: string;
+  dst_port: number;
+  protocol: string;
+  sni: string | null;
+  provider: string | null;
+  anonymizer_kind: AnonymizerKind;
+  bytes_tx: number;
+  bytes_rx: number;
+  duration_ms: number;
+  baseline_ratio: number | null;
+  process_id: number | null;
+  process_name: string | null;
+  parent_process_name: string | null;
+  correlated_files: FileAccessEvent[];
+  dns_query: string | null;
+  unknowns: string[];
+  confidence: Confidence;
+  observed_at_ns: number;
+}
+
+export interface LeakReportFilter {
+  session_id?: string | null;
+  min_bytes_tx?: number | null;
+  anonymizer_only?: boolean | null;
+  search?: string | null;
+  limit?: number | null;
+}
+
 export interface GeoRecord {
   ip: string;
   lat: number | null;

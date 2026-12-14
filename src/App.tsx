@@ -4,6 +4,7 @@ import {
   Activity,
   AlertOctagon,
   Boxes,
+  EyeOff,
   FileSearch,
   GitFork,
   Globe,
@@ -16,6 +17,7 @@ import {
 import { netpathApi } from "./api/tauri";
 import { AlertCenterView } from "./components/AlertCenterView";
 import { ConnectionsView } from "./components/ConnectionsView";
+import { DataLeakAnonView } from "./components/DataLeakAnonView";
 import { EvidenceMicroscopeDrawer } from "./components/EvidenceMicroscopeDrawer";
 import { GlobalMapView } from "./components/GlobalMapView";
 import { InfrastructureExplorerView } from "./components/InfrastructureExplorerView";
@@ -30,11 +32,16 @@ import type {
   AdapterInfo,
   AlertRecord,
   AlertStatus,
+  AnonTraceReport,
+  AnonymizerEntry,
+  AnonymizerKind,
   AppSettings,
   AuditLogEntry,
   CaptureSession,
+  DataLeakIncident,
   DetectionRule,
   ExternalIdsAvailability,
+  FileAccessEvent,
   FlowEvidence,
   FlowFilter,
   FlowRecord,
@@ -57,6 +64,7 @@ type ScreenTab =
   | "monitor"
   | "connections"
   | "alerts"
+  | "dataleak"
   | "infrastructure"
   | "inventory"
   | "topology"
@@ -114,6 +122,13 @@ export function App() {
   const [isScanningAlerts, setIsScanningAlerts] = useState(false);
   const [isImportingIdsLog, setIsImportingIdsLog] = useState(false);
   const [isRunningExternalIds, setIsRunningExternalIds] = useState(false);
+
+  const [leakIncidents, setLeakIncidents] = useState<DataLeakIncident[]>([]);
+  const [anonTraces, setAnonTraces] = useState<AnonTraceReport[]>([]);
+  const [anonymizerEntries, setAnonymizerEntries] = useState<AnonymizerEntry[]>([]);
+  const [fileAccessEvents, setFileAccessEvents] = useState<FileAccessEvent[]>([]);
+  const [isImportingAnonList, setIsImportingAnonList] = useState(false);
+  const [isImportingFileLog, setIsImportingFileLog] = useState(false);
 
   const effectiveSessionId = selectedSessionId ?? snapshot?.session?.session_id ?? null;
 
@@ -334,7 +349,25 @@ export function App() {
     await refreshCoreViews();
     await refreshInventoryState();
     await refreshStage4State();
+    await refreshStage5State();
   };
+
+  const refreshStage5State = useCallback(async () => {
+    const [incList, traceList, anonList, fileList] = await Promise.all([
+      netpathApi.listDataLeakIncidents({ session_id: effectiveSessionId, limit: 200 }).catch(() => []),
+      netpathApi.listAnonTraces(effectiveSessionId).catch(() => []),
+      netpathApi.listAnonymizerEntries().catch(() => []),
+      netpathApi.listFileAccessEvents(500).catch(() => []),
+    ]);
+    setLeakIncidents(incList);
+    setAnonTraces(traceList);
+    setAnonymizerEntries(anonList);
+    setFileAccessEvents(fileList);
+  }, [effectiveSessionId]);
+
+  useEffect(() => {
+    void refreshStage5State();
+  }, [refreshStage5State, activeTab, sessions.length]);
 
   const refreshStage4State = useCallback(async () => {
     const [alertList, ruleList, baselineList, avail] = await Promise.all([
@@ -583,6 +616,37 @@ export function App() {
     }
   };
 
+  const handleImportAnonymizerList = async (
+    path: string,
+    defaultKind: AnonymizerKind | null,
+  ) => {
+    setIsImportingAnonList(true);
+    setBannerError(null);
+    try {
+      await netpathApi.importAnonymizerList(path, defaultKind);
+      await refreshStage5State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsImportingAnonList(false);
+    }
+  };
+
+  const handleImportFileAccessLog = async (path: string) => {
+    setIsImportingFileLog(true);
+    setBannerError(null);
+    try {
+      await netpathApi.importFileAccessLog(path);
+      await refreshStage5State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsImportingFileLog(false);
+    }
+  };
+
   const openAlertCount = alerts.filter((a) => a.status === "open").length;
   const activeSessionHasPcap = Boolean(
     sessions.find((s) => s.session_id === effectiveSessionId)?.source_file_path,
@@ -592,6 +656,7 @@ export function App() {
     { id: "monitor", label: "Live Monitor", icon: Activity },
     { id: "connections", label: "Connections", icon: Network },
     { id: "alerts", label: "Alerts", icon: ShieldAlert, badge: openAlertCount },
+    { id: "dataleak", label: "Data Leak & Anon", icon: EyeOff },
     { id: "infrastructure", label: "Infrastructure", icon: Radar },
     { id: "inventory", label: "Inventory", icon: Boxes },
     { id: "topology", label: "Topology Graph", icon: GitFork },
@@ -715,6 +780,25 @@ export function App() {
               onImportIdsLog={handleImportIdsLog}
               onRunExternalIds={handleRunExternalIds}
               onRefresh={refreshStage4State}
+              onInspectFlow={(flowId) => void handleSelectFlow(flowId)}
+              onInspectPackets={(flowId) => {
+                setPacketFilter({ flow_id: flowId, limit: 200, offset: 0 });
+                setActiveTab("packets");
+              }}
+            />
+          )}
+
+          {activeTab === "dataleak" && (
+            <DataLeakAnonView
+              incidents={leakIncidents}
+              anonTraces={anonTraces}
+              anonymizerEntries={anonymizerEntries}
+              fileEvents={fileAccessEvents}
+              importingAnonList={isImportingAnonList}
+              importingFileLog={isImportingFileLog}
+              onImportAnonymizerList={handleImportAnonymizerList}
+              onImportFileAccessLog={handleImportFileAccessLog}
+              onRefresh={refreshStage5State}
               onInspectFlow={(flowId) => void handleSelectFlow(flowId)}
               onInspectPackets={(flowId) => {
                 setPacketFilter({ flow_id: flowId, limit: 200, offset: 0 });

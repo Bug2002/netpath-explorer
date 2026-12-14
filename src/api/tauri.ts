@@ -6,14 +6,19 @@ import type {
   AlertFilter,
   AlertRecord,
   AlertStatus,
+  AnonTraceReport,
+  AnonymizerEntry,
+  AnonymizerKind,
   AppSettings,
   AuditLogEntry,
   CaptureErrorEvent,
   CaptureSession,
   CaptureStatsEvent,
+  DataLeakIncident,
   DetectionRule,
   DeviceInterface,
   ExternalIdsAvailability,
+  FileAccessEvent,
   FlowEvidence,
   FlowFilter,
   FlowRecord,
@@ -24,6 +29,7 @@ import type {
   InventoryAsset,
   L2DiscoveryEvent,
   LanDiscoverySnapshot,
+  LeakReportFilter,
   PacketDetail,
   PacketFilter,
   PacketRecord,
@@ -215,6 +221,33 @@ export const netpathApi = {
 
   listHostBaselines(): Promise<HostBaseline[]> {
     return invoke<HostBaseline[]>("list_host_baselines");
+  },
+
+  importAnonymizerList(
+    path: string,
+    defaultKind: AnonymizerKind | null = null,
+  ): Promise<AnonymizerEntry[]> {
+    return invoke<AnonymizerEntry[]>("import_anonymizer_list", { path, defaultKind });
+  },
+
+  listAnonymizerEntries(): Promise<AnonymizerEntry[]> {
+    return invoke<AnonymizerEntry[]>("list_anonymizer_entries");
+  },
+
+  importFileAccessLog(path: string): Promise<FileAccessEvent[]> {
+    return invoke<FileAccessEvent[]>("import_file_access_log", { path });
+  },
+
+  listFileAccessEvents(limit: number | null = 500): Promise<FileAccessEvent[]> {
+    return invoke<FileAccessEvent[]>("list_file_access_events", { limit });
+  },
+
+  listAnonTraces(sessionId: string | null = null): Promise<AnonTraceReport[]> {
+    return invoke<AnonTraceReport[]>("list_anon_traces", { sessionId });
+  },
+
+  listDataLeakIncidents(filter: LeakReportFilter | null = null): Promise<DataLeakIncident[]> {
+    return invoke<DataLeakIncident[]>("list_data_leak_incidents", { filter });
   },
 
   onCaptureStats(handler: (ev: CaptureStatsEvent) => void): Promise<UnlistenFn> {
