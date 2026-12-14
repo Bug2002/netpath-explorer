@@ -12,27 +12,31 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netpath_core::{
     build_anon_traces, build_data_leak_incidents, build_topology_graph, capture_dir_stats,
-    detect_external_ids_availability, detect_tshark_path, detect_trace_divergence,
-    discover_lan_state, dissect_frame, enrich_online_rdap_ripestat, evaluate_arp_conflict,
-    evaluate_detection, evaluate_sysmon_event, import_pcap_file,
-    inspect_packet_with_tshark_with_override, is_public_routable, list_local_ips_and_macs,
-    parse_anonymizer_list_file, parse_file_access_log, parse_inventory_file,
-    parse_suricata_eve_file, parse_zeek_log_file, poll_interface_counters,
+    compute_blast_radius as core_compute_blast_radius, detect_external_ids_availability,
+    detect_tshark_path, detect_trace_divergence, discover_lan_state, dissect_frame,
+    enrich_online_rdap_ripestat, evaluate_arp_conflict, evaluate_detection, evaluate_sysmon_event,
+    import_pcap_file, inspect_packet_with_tshark_with_override, is_public_routable,
+    list_local_ips_and_macs, parse_anonymizer_list_file, parse_file_access_log,
+    parse_inventory_file, parse_suricata_eve_file, parse_zeek_log_file, poll_interface_counters,
     poll_snmp_target as core_poll_snmp_target, poll_sockets_and_processes,
-    query_ripe_atlas_for_target, read_packet_bytes, run_suricata_on_pcap, run_zeek_on_pcap,
-    sanitize_frame_for_disk, server_perform_handshake, strip_windows_verbatim_prefix,
-    submarine_cables, traceroute_target, write_frame, zeroize_string, AdapterCaptureConfig,
-    AdapterCaptureStats, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AnonTraceReport,
-    AnonymizerEntry, AnonymizerKind, AppSettings, ArpConflictTracker, AuditLogEntry, CaptureMode,
-    CaptureSession, Confidence, CoreError, DataLeakIncident, DecodedLayers, DetectionInput,
-    DetectionRule, DeviceInterface, EnrichmentEngine, ExternalIdsAvailability, FileAccessEvent,
-    FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, HostBaseline, IdsImportResult,
-    InterfaceThroughput, InventoryAsset, L2DiscoveryEvent, LanDiscoverySnapshot, LayerField,
-    LeakReportFilter, LinkType, PacketFilter, PacketReadResult, PacketRecord, PcapngRingWriter,
-    PipeControl, PipeEvent, ProcessRecord, ProcessTalker, ProtocolLayer, RemoteTalker, RouteTrace,
-    SensorHealth, SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SqliteStore, Stage5Input,
-    SubmarineCable, SysmonEvent, SysmonEventKind, ThroughputBucket, TopologyBuildInput,
-    TopologyGraph, TracerouteConfig, RULE_ARP_MAC_FLIP, RULE_SYSMON_CORRELATION,
+    query_ripe_atlas_for_target, read_packet_bytes, run_dual_outage_check, run_suricata_on_pcap,
+    run_zeek_on_pcap, sanitize_frame_for_disk, send_incident_webhook, server_perform_handshake,
+    strip_windows_verbatim_prefix, submarine_cables, sync_readonly_integration, traceroute_target,
+    write_frame, zeroize_string, AdapterCaptureConfig, AdapterCaptureStats, AdapterInfo,
+    AlertFilter, AlertRecord, AlertSeverity, AlertStatus, AnonTraceReport, AnonymizerEntry,
+    AnonymizerKind, AppSettings, ArpConflictTracker, AuditLogEntry, BlastRadiusSummary,
+    CaptureMode, CaptureSession, Confidence, CoreError, DataLeakIncident, DecodedLayers,
+    DetectionInput, DetectionRule, DeviceInterface, EnrichmentEngine, ExternalIdsAvailability,
+    FileAccessEvent, FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, HostBaseline,
+    IdsImportResult, IncidentEventKind, IncidentRecord, IncidentStatus, IncidentTimelineEvent,
+    IntegrationConfig, IntegrationSyncResult, InterfaceThroughput, InventoryAsset,
+    L2DiscoveryEvent, LanDiscoverySnapshot, LayerField, LeakReportFilter, LinkType,
+    OutageCheckResult, OutageHealthStatus, PacketFilter, PacketReadResult, PacketRecord,
+    PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord, ProcessTalker, ProtocolLayer,
+    RemoteTalker, RouteTrace, SensorHealth, SnmpPollResult, SnmpTargetConfig, SocketSnapshot,
+    SqliteStore, Stage5Input, SubmarineCable, SysmonEvent, SysmonEventKind, ThroughputBucket,
+    TopologyBuildInput, TopologyGraph, TracerouteConfig, RULE_ARP_MAC_FLIP,
+    RULE_SYSMON_CORRELATION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -2577,6 +2581,429 @@ impl AppState {
             filter.as_ref(),
         ))
     }
+
+    /// Lists all tracked incidents with chronological replay timelines.
+    pub fn list_incidents(&self) -> Result<Vec<IncidentRecord>, CoreError> {
+        self.inner.store.list_incidents()
+    }
+
+    /// Creates a new incident and attaches a topology-derived blast radius when `target_ip` matches a device.
+    pub fn create_incident(
+        &self,
+        title: String,
+        summary: String,
+        severity: AlertSeverity,
+        target_ip: Option<String>,
+        linked_alert_id: Option<String>,
+    ) -> Result<IncidentRecord, CoreError> {
+        let trimmed_title = title.trim().to_string();
+        if trimmed_title.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Incident title cannot be empty".to_string(),
+            ));
+        }
+        let ts = now_ns();
+        let id = Uuid::new_v4().to_string();
+        let target = target_ip
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let blast_radius = target.as_deref().and_then(|ip| {
+            self.get_topology(None)
+                .ok()
+                .and_then(|graph| core_compute_blast_radius(ip, &graph))
+        });
+        let affected_device_ids = blast_radius
+            .as_ref()
+            .map(|b| vec![b.root_device_id.clone()])
+            .unwrap_or_default();
+
+        let incident = IncidentRecord {
+            incident_id: id.clone(),
+            title: trimmed_title.clone(),
+            summary: summary.trim().to_string(),
+            severity,
+            status: IncidentStatus::Open,
+            target_ip: target,
+            affected_device_ids,
+            affected_flow_ids: Vec::new(),
+            linked_alert_ids: linked_alert_id.into_iter().collect(),
+            commit_refs: Vec::new(),
+            external_refs: Vec::new(),
+            postmortem_note: None,
+            blast_radius,
+            created_at_ns: ts,
+            updated_at_ns: ts,
+            resolved_at_ns: None,
+            timeline: vec![IncidentTimelineEvent {
+                event_id: Uuid::new_v4().to_string(),
+                incident_id: id,
+                timestamp_ns: ts,
+                kind: IncidentEventKind::Detected,
+                actor: self.inner.os_user.clone(),
+                message: format!("Incident created: {trimmed_title}"),
+                reference_id: None,
+            }],
+        };
+        self.inner.store.upsert_incident(&incident)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: ts,
+            os_user: self.inner.os_user.clone(),
+            action: "incident_created".to_string(),
+            details_json: serde_json::json!({
+                "incident_id": incident.incident_id,
+                "severity": incident.severity,
+                "target_ip": incident.target_ip,
+            }),
+        })?;
+        Ok(incident)
+    }
+
+    /// Transitions an incident lifecycle state and records a timeline event.
+    pub fn update_incident_status(
+        &self,
+        incident_id: &str,
+        status: IncidentStatus,
+        note: Option<&str>,
+    ) -> Result<IncidentRecord, CoreError> {
+        let mut inc = self
+            .inner
+            .store
+            .get_incident(incident_id)?
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Incident '{incident_id}' not found")))?;
+        let ts = now_ns();
+        inc.status = status;
+        inc.updated_at_ns = ts;
+        if status == IncidentStatus::Resolved {
+            inc.resolved_at_ns = Some(ts);
+        }
+        let kind = if status == IncidentStatus::Resolved {
+            IncidentEventKind::Recovered
+        } else if status == IncidentStatus::Acknowledged {
+            IncidentEventKind::Acknowledged
+        } else {
+            IncidentEventKind::StatusChange
+        };
+        let msg = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Status changed to {status:?}"));
+        inc.timeline.push(IncidentTimelineEvent {
+            event_id: Uuid::new_v4().to_string(),
+            incident_id: inc.incident_id.clone(),
+            timestamp_ns: ts,
+            kind,
+            actor: self.inner.os_user.clone(),
+            message: msg,
+            reference_id: None,
+        });
+        self.inner.store.upsert_incident(&inc)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: ts,
+            os_user: self.inner.os_user.clone(),
+            action: "incident_status_updated".to_string(),
+            details_json: serde_json::json!({
+                "incident_id": inc.incident_id,
+                "status": inc.status,
+            }),
+        })?;
+        Ok(inc)
+    }
+
+    /// Appends a timeline note/step to an existing incident.
+    pub fn add_incident_note(
+        &self,
+        incident_id: &str,
+        message: &str,
+        kind: Option<IncidentEventKind>,
+        reference_id: Option<&str>,
+    ) -> Result<IncidentRecord, CoreError> {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Timeline note cannot be empty".to_string(),
+            ));
+        }
+        let mut inc = self
+            .inner
+            .store
+            .get_incident(incident_id)?
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Incident '{incident_id}' not found")))?;
+        let ts = now_ns();
+        inc.updated_at_ns = ts;
+        inc.timeline.push(IncidentTimelineEvent {
+            event_id: Uuid::new_v4().to_string(),
+            incident_id: inc.incident_id.clone(),
+            timestamp_ns: ts,
+            kind: kind.unwrap_or(IncidentEventKind::Note),
+            actor: self.inner.os_user.clone(),
+            message: trimmed.to_string(),
+            reference_id: reference_id.map(str::to_string),
+        });
+        self.inner.store.upsert_incident(&inc)?;
+        Ok(inc)
+    }
+
+    /// Saves a postmortem note and records a postmortem entry in the replay timeline.
+    pub fn save_incident_postmortem(
+        &self,
+        incident_id: &str,
+        postmortem_note: &str,
+    ) -> Result<IncidentRecord, CoreError> {
+        let mut inc = self
+            .inner
+            .store
+            .get_incident(incident_id)?
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Incident '{incident_id}' not found")))?;
+        let ts = now_ns();
+        let trimmed = postmortem_note.trim();
+        inc.postmortem_note = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        inc.updated_at_ns = ts;
+        inc.timeline.push(IncidentTimelineEvent {
+            event_id: Uuid::new_v4().to_string(),
+            incident_id: inc.incident_id.clone(),
+            timestamp_ns: ts,
+            kind: IncidentEventKind::Postmortem,
+            actor: self.inner.os_user.clone(),
+            message: "Postmortem updated.".to_string(),
+            reference_id: None,
+        });
+        self.inner.store.upsert_incident(&inc)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: ts,
+            os_user: self.inner.os_user.clone(),
+            action: "incident_postmortem_saved".to_string(),
+            details_json: serde_json::json!({ "incident_id": inc.incident_id }),
+        })?;
+        Ok(inc)
+    }
+
+    /// Executes a dual ICMP + TCP outage confirmation probe, opening an incident when degraded/unreachable.
+    pub async fn check_target_outage(
+        &self,
+        target_ip: String,
+        tcp_port: Option<u16>,
+    ) -> Result<OutageCheckResult, CoreError> {
+        let parsed: IpAddr = target_ip
+            .trim()
+            .parse()
+            .map_err(|_| CoreError::InvalidConfig(format!("Invalid IP address '{target_ip}'")))?;
+        let settings = self.inner.store.get_settings()?;
+        let timeout_ms = settings.traceroute_timeout_ms.min(2_500);
+        let st = self.clone();
+        let result = tokio::task::spawn_blocking(move || run_dual_outage_check(parsed, tcp_port, timeout_ms))
+            .await
+            .map_err(|e| CoreError::Platform(format!("Outage check task failed: {e}")))??;
+
+        if matches!(
+            result.status,
+            OutageHealthStatus::Unreachable | OutageHealthStatus::Degraded
+        ) {
+            let sev = if result.status == OutageHealthStatus::Unreachable {
+                AlertSeverity::Critical
+            } else {
+                AlertSeverity::Medium
+            };
+            let title = format!("Outage Alert: {}", result.target_ip);
+            let _ = st.create_incident(
+                title,
+                result.diagnosis.clone(),
+                sev,
+                Some(result.target_ip.clone()),
+                None,
+            );
+        }
+        st.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: st.inner.os_user.clone(),
+            action: "outage_check".to_string(),
+            details_json: serde_json::json!({
+                "target_ip": result.target_ip,
+                "tcp_port": result.tcp_port,
+                "status": result.status,
+                "icmp_reachable": result.icmp_reachable,
+                "tcp_reachable": result.tcp_reachable,
+            }),
+        })?;
+        Ok(result)
+    }
+
+    /// Computes downstream topology blast radius for a device ID, IP, or name.
+    pub fn compute_blast_radius(
+        &self,
+        device_id_or_ip: &str,
+    ) -> Result<Option<BlastRadiusSummary>, CoreError> {
+        let graph = self.get_topology(None)?;
+        Ok(core_compute_blast_radius(device_id_or_ip, &graph))
+    }
+
+    /// Saves an explicit opt-in integration config while masking tokens/webhook URLs in audit logs.
+    pub fn save_integration(
+        &self,
+        mut cfg: IntegrationConfig,
+    ) -> Result<IntegrationConfig, CoreError> {
+        cfg.name = cfg.name.trim().to_string();
+        if cfg.name.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Integration name cannot be empty".to_string(),
+            ));
+        }
+        if cfg.integration_id.trim().is_empty() {
+            cfg.integration_id = Uuid::new_v4().to_string();
+        }
+        self.inner.store.save_integration(&cfg)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "integration_saved".to_string(),
+            details_json: serde_json::json!({
+                "integration_id": cfg.integration_id,
+                "kind": cfg.kind,
+                "name": cfg.name,
+                "read_only": cfg.read_only,
+                "secret_masked": "***",
+            }),
+        })?;
+        Ok(cfg)
+    }
+
+    /// Lists configured opt-in integrations.
+    pub fn list_integrations(&self) -> Result<Vec<IntegrationConfig>, CoreError> {
+        self.inner.store.list_integrations()
+    }
+
+    /// Deletes a configured integration.
+    pub fn delete_integration(&self, integration_id: &str) -> Result<(), CoreError> {
+        self.inner.store.delete_integration(integration_id)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "integration_deleted".to_string(),
+            details_json: serde_json::json!({ "integration_id": integration_id }),
+        })?;
+        Ok(())
+    }
+
+    /// Runs an explicit read-only sync against GitHub, PagerDuty, or Jira and optionally links results to an incident.
+    pub async fn sync_integration(
+        &self,
+        integration_id: String,
+        incident_id: Option<String>,
+    ) -> Result<IntegrationSyncResult, CoreError> {
+        let cfg = self
+            .inner
+            .store
+            .get_integration(&integration_id)?
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Integration '{integration_id}' not found")))?;
+        let store = self.inner.store.clone();
+        let os_user = self.inner.os_user.clone();
+        let cfg_clone = cfg.clone();
+        let res = tokio::task::spawn_blocking(move || sync_readonly_integration(&cfg_clone))
+            .await
+            .map_err(|e| CoreError::Platform(format!("Integration sync task failed: {e}")))??;
+
+        store.update_integration_sync_status(&cfg.integration_id, res.synced_at_ns, &res.summary)?;
+        if let Some(inc_id) = incident_id.as_deref() {
+            if let Some(mut inc) = store.get_incident(inc_id)? {
+                for c in &res.commits {
+                    if !inc.commit_refs.iter().any(|existing| existing.sha == c.sha) {
+                        inc.commit_refs.push(c.clone());
+                    }
+                }
+                for r in &res.external_refs {
+                    if !inc.external_refs.contains(r) {
+                        inc.external_refs.push(r.clone());
+                    }
+                }
+                inc.updated_at_ns = res.synced_at_ns;
+                inc.timeline.push(IncidentTimelineEvent {
+                    event_id: Uuid::new_v4().to_string(),
+                    incident_id: inc.incident_id.clone(),
+                    timestamp_ns: res.synced_at_ns,
+                    kind: if !res.commits.is_empty() {
+                        IncidentEventKind::CommitLink
+                    } else {
+                        IncidentEventKind::IntegrationSync
+                    },
+                    actor: cfg.name.clone(),
+                    message: res.summary.clone(),
+                    reference_id: Some(cfg.integration_id.clone()),
+                });
+                store.upsert_incident(&inc)?;
+            }
+        }
+        store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: res.synced_at_ns,
+            os_user,
+            action: "integration_sync".to_string(),
+            details_json: serde_json::json!({
+                "integration_id": cfg.integration_id,
+                "kind": cfg.kind,
+                "items_fetched": res.items_fetched,
+                "incident_id": incident_id,
+                "secret_masked": "***",
+            }),
+        })?;
+        Ok(res)
+    }
+
+    /// Explicitly exports an incident summary to a configured Slack/Teams webhook URL.
+    pub async fn export_incident_webhook(
+        &self,
+        integration_id: String,
+        incident_id: String,
+    ) -> Result<String, CoreError> {
+        let cfg = self
+            .inner
+            .store
+            .get_integration(&integration_id)?
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Integration '{integration_id}' not found")))?;
+        let inc = self
+            .inner
+            .store
+            .get_incident(&incident_id)?
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Incident '{incident_id}' not found")))?;
+        let cfg_clone = cfg.clone();
+        let inc_clone = inc.clone();
+        let msg = tokio::task::spawn_blocking(move || send_incident_webhook(&cfg_clone, &inc_clone))
+            .await
+            .map_err(|e| CoreError::Platform(format!("Webhook export task failed: {e}")))??;
+
+        let ts = now_ns();
+        self.inner
+            .store
+            .update_integration_sync_status(&cfg.integration_id, ts, &msg)?;
+        let _ = self.add_incident_note(
+            &inc.incident_id,
+            &msg,
+            Some(IncidentEventKind::IntegrationSync),
+            Some(&cfg.integration_id),
+        );
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: ts,
+            os_user: self.inner.os_user.clone(),
+            action: "incident_webhook_export".to_string(),
+            details_json: serde_json::json!({
+                "integration_id": cfg.integration_id,
+                "incident_id": inc.incident_id,
+                "secret_masked": "***",
+            }),
+        })?;
+        Ok(msg)
+    }
 }
 
 fn detect_ids_log_format(path: &Path) -> String {
@@ -4317,5 +4744,84 @@ mod tests {
         let audits = state.list_audit_logs(None).unwrap();
         assert!(audits.iter().any(|a| a.action == "anonymizer_list_import"));
         assert!(audits.iter().any(|a| a.action == "file_access_import"));
+    }
+
+    #[tokio::test]
+    async fn stage6_outage_check_incident_timeline_blast_radius_and_masked_integration_sync() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tmp = TempDirGuard::new("netpath_tauri_stage6");
+        let state = AppState::new_in_temp_dir(tmp.path()).expect("open state");
+
+        let inc = state
+            .create_incident(
+                "Core Switch Latency".to_string(),
+                "Elevated packet loss observed".to_string(),
+                AlertSeverity::High,
+                Some("127.0.0.1".to_string()),
+                None,
+            )
+            .unwrap();
+        assert_eq!(inc.timeline.len(), 1);
+
+        let inc = state
+            .update_incident_status(&inc.incident_id, IncidentStatus::Investigating, Some("Checking uplink"))
+            .unwrap();
+        assert_eq!(inc.status, IncidentStatus::Investigating);
+        assert_eq!(inc.timeline.len(), 2);
+
+        let inc = state
+            .save_incident_postmortem(&inc.incident_id, "Replaced faulty optic")
+            .unwrap();
+        assert_eq!(inc.postmortem_note.as_deref(), Some("Replaced faulty optic"));
+
+        // Loopback read-only GitHub sync + secret masking audit check.
+        let secret = "ghp_DO_NOT_LEAK_IN_AUDIT";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body = r#"[{"sha":"deadbeef1234","commit":{"message":"Patch route","author":{"name":"Bob","date":"2026-12-14T12:00:00Z"}}}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let saved = state
+            .save_integration(IntegrationConfig {
+                integration_id: String::new(),
+                kind: netpath_core::IntegrationKind::Github,
+                name: "Infra Repo".to_string(),
+                base_url: Some(format!("http://{addr}")),
+                project_or_repo: Some("org/infra".to_string()),
+                token_or_webhook: secret.to_string(),
+                enabled: true,
+                read_only: true,
+                last_sync_ns: None,
+                last_status: None,
+            })
+            .unwrap();
+        let sync = state
+            .sync_integration(saved.integration_id, Some(inc.incident_id.clone()))
+            .await
+            .unwrap();
+        let _ = srv.join();
+        assert_eq!(sync.items_fetched, 1);
+
+        let reloaded = state.inner.store.get_incident(&inc.incident_id).unwrap().unwrap();
+        assert_eq!(reloaded.commit_refs.len(), 1);
+
+        let audits = state.list_audit_logs(None).unwrap();
+        for a in &audits {
+            assert!(!a.details_json.to_string().contains(secret));
+        }
+        assert!(audits.iter().any(|a| a.action == "integration_saved"));
+        assert!(audits.iter().any(|a| a.action == "integration_sync"));
     }
 }

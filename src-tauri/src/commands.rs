@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 
 use netpath_core::{
-    AdapterCaptureConfig, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AnonTraceReport,
-    AnonymizerEntry, AnonymizerKind, AppSettings, AuditLogEntry, CaptureSession, CoreError,
-    DataLeakIncident, DetectionRule, DeviceInterface, ExternalIdsAvailability, FileAccessEvent,
-    FlowEvidence, FlowFilter, FlowRecord, GeoRecord, HostBaseline, IdsImportResult, InventoryAsset,
-    L2DiscoveryEvent, LanDiscoverySnapshot, LeakReportFilter, PacketFilter, PacketRecord,
+    AdapterCaptureConfig, AdapterInfo, AlertFilter, AlertRecord, AlertSeverity, AlertStatus,
+    AnonTraceReport, AnonymizerEntry, AnonymizerKind, AppSettings, AuditLogEntry,
+    BlastRadiusSummary, CaptureSession, CoreError, DataLeakIncident, DetectionRule,
+    DeviceInterface, ExternalIdsAvailability, FileAccessEvent, FlowEvidence, FlowFilter,
+    FlowRecord, GeoRecord, HostBaseline, IdsImportResult, IncidentEventKind, IncidentRecord,
+    IncidentStatus, IntegrationConfig, IntegrationSyncResult, InventoryAsset, L2DiscoveryEvent,
+    LanDiscoverySnapshot, LeakReportFilter, OutageCheckResult, PacketFilter, PacketRecord,
     RouteTrace, SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SubmarineCable, TopologyGraph,
 };
 use tauri::{AppHandle, State};
@@ -441,4 +443,131 @@ pub async fn list_data_leak_incidents(
 ) -> Result<Vec<DataLeakIncident>, String> {
     let st = state.inner().clone();
     run_blocking(move || st.list_data_leak_incidents(filter)).await
+}
+
+#[tauri::command]
+pub async fn list_incidents(state: State<'_, AppState>) -> Result<Vec<IncidentRecord>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_incidents()).await
+}
+
+#[tauri::command]
+pub async fn create_incident(
+    state: State<'_, AppState>,
+    title: String,
+    summary: String,
+    severity: AlertSeverity,
+    target_ip: Option<String>,
+    linked_alert_id: Option<String>,
+) -> Result<IncidentRecord, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.create_incident(title, summary, severity, target_ip, linked_alert_id))
+        .await
+}
+
+#[tauri::command]
+pub async fn update_incident_status(
+    state: State<'_, AppState>,
+    incident_id: String,
+    status: IncidentStatus,
+    note: Option<String>,
+) -> Result<IncidentRecord, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.update_incident_status(&incident_id, status, note.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn add_incident_note(
+    state: State<'_, AppState>,
+    incident_id: String,
+    message: String,
+    kind: Option<IncidentEventKind>,
+    reference_id: Option<String>,
+) -> Result<IncidentRecord, String> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.add_incident_note(&incident_id, &message, kind, reference_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_incident_postmortem(
+    state: State<'_, AppState>,
+    incident_id: String,
+    postmortem_note: String,
+) -> Result<IncidentRecord, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.save_incident_postmortem(&incident_id, &postmortem_note)).await
+}
+
+#[tauri::command]
+pub async fn check_target_outage(
+    state: State<'_, AppState>,
+    target_ip: String,
+    tcp_port: Option<u16>,
+) -> Result<OutageCheckResult, String> {
+    state
+        .check_target_outage(target_ip, tcp_port)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn compute_blast_radius(
+    state: State<'_, AppState>,
+    device_id_or_ip: String,
+) -> Result<Option<BlastRadiusSummary>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.compute_blast_radius(&device_id_or_ip)).await
+}
+
+#[tauri::command]
+pub async fn save_integration(
+    state: State<'_, AppState>,
+    config: IntegrationConfig,
+) -> Result<IntegrationConfig, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.save_integration(config)).await
+}
+
+#[tauri::command]
+pub async fn list_integrations(
+    state: State<'_, AppState>,
+) -> Result<Vec<IntegrationConfig>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_integrations()).await
+}
+
+#[tauri::command]
+pub async fn delete_integration(
+    state: State<'_, AppState>,
+    integration_id: String,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.delete_integration(&integration_id)).await
+}
+
+#[tauri::command]
+pub async fn sync_integration(
+    state: State<'_, AppState>,
+    integration_id: String,
+    incident_id: Option<String>,
+) -> Result<IntegrationSyncResult, String> {
+    state
+        .sync_integration(integration_id, incident_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn export_incident_webhook(
+    state: State<'_, AppState>,
+    integration_id: String,
+    incident_id: String,
+) -> Result<String, String> {
+    state
+        .export_incident_webhook(integration_id, incident_id)
+        .await
+        .map_err(err_str)
 }
