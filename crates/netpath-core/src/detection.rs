@@ -1364,4 +1364,41 @@ mod tests {
         });
         assert!(out.alerts.is_empty());
     }
+
+    #[test]
+    fn throughput_evaluates_10000_flows_without_panicking() {
+        let flows: Vec<FlowRecord> = (0..10_000u32)
+            .map(|i| {
+                mk_flow(
+                    &format!("perf-{i}"),
+                    &format!("10.0.{}.{}", (i / 256) % 250, i % 250),
+                    "203.0.113.10",
+                    443,
+                    1_000_000_000 + i64::from(i) * 10_000,
+                    512,
+                    256,
+                )
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let out = evaluate_detection(&DetectionInput {
+            session_id: Some("perf-sess"),
+            flows: &flows,
+            dns_events: &[],
+            tls_sessions: &[],
+            http_requests: &[],
+            arp_conflicts: &[],
+            sysmon_events: &[],
+            existing_baselines: &[],
+            rule_enabled: &HashMap::new(),
+            now_ns: 9_000_000_000,
+        });
+        let elapsed = start.elapsed();
+        assert!(!out.updated_baselines.is_empty());
+        assert!(
+            elapsed.as_secs() < 15,
+            "10k flow detection unexpectedly slow: {:?}",
+            elapsed
+        );
+    }
 }

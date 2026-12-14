@@ -2,7 +2,7 @@
 //! processes, audit logs, and validated application settings.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -178,10 +178,27 @@ impl SqliteWriteTx<'_> {
     }
 }
 
+/// Diagnostic health summary and compaction report for the local SQLite database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageHealthReport {
+    pub schema_version: i64,
+    pub integrity_ok: bool,
+    pub integrity_message: String,
+    pub db_size_bytes: u64,
+    pub wal_size_bytes: u64,
+    pub session_count: u64,
+    pub flow_count: u64,
+    pub packet_count: u64,
+    pub alert_count: u64,
+    pub incident_count: u64,
+    pub inventory_count: u64,
+}
+
 /// Thread-safe SQLite WAL persistence store for all Stage 1 endpoint network evidence.
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    db_path: Option<PathBuf>,
 }
 
 impl SqliteStore {
@@ -196,6 +213,7 @@ impl SqliteStore {
         configure_and_migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: Some(path.to_path_buf()),
         })
     }
 
@@ -205,7 +223,63 @@ impl SqliteStore {
         configure_and_migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: None,
         })
+    }
+
+    /// Runs `PRAGMA integrity_check`, reports schema version, file/WAL sizes, and core row counts.
+    pub fn check_health(&self) -> Result<StorageHealthReport, CoreError> {
+        let conn = self.lock_conn()?;
+        let schema_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
+        let integrity_message: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(db_err)?;
+        let integrity_ok = integrity_message.eq_ignore_ascii_case("ok");
+
+        let count = |table: &str| -> Result<u64, CoreError> {
+            let v: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .map_err(db_err)?;
+            i64_to_u64(v)
+        };
+
+        let (db_size_bytes, wal_size_bytes) = if let Some(ref p) = self.db_path {
+            let db_len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let mut wal_os = p.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            let wal_len = std::fs::metadata(PathBuf::from(wal_os))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            (db_len, wal_len)
+        } else {
+            (0, 0)
+        };
+
+        Ok(StorageHealthReport {
+            schema_version,
+            integrity_ok,
+            integrity_message,
+            db_size_bytes,
+            wal_size_bytes,
+            session_count: count("capture_sessions")?,
+            flow_count: count("flows")?,
+            packet_count: count("packets")?,
+            alert_count: count("alerts")?,
+            incident_count: count("incidents")?,
+            inventory_count: count("inventory_assets")?,
+        })
+    }
+
+    /// Truncates the WAL log and compacts the database via `VACUUM`, returning refreshed health stats.
+    pub fn optimize_database(&self) -> Result<StorageHealthReport, CoreError> {
+        {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+                .map_err(db_err)?;
+        }
+        self.check_health()
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CoreError> {
@@ -5865,5 +5939,25 @@ mod tests {
         store.reset_session_data().unwrap();
         assert!(store.list_incidents().unwrap().is_empty());
         assert_eq!(store.list_integrations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sqlite_health_check_and_optimize_succeed() {
+        let dir = std::env::temp_dir().join(format!("netpath-health-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("netpath.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+
+        let h1 = store.check_health().unwrap();
+        assert!(h1.integrity_ok);
+        assert_eq!(h1.schema_version, 6);
+        assert!(h1.db_size_bytes > 0);
+
+        let h2 = store.optimize_database().unwrap();
+        assert!(h2.integrity_ok);
+        assert_eq!(h2.schema_version, 6);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
