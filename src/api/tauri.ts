@@ -3,17 +3,24 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AdapterCaptureConfig,
   AdapterInfo,
+  AlertFilter,
+  AlertRecord,
+  AlertStatus,
   AppSettings,
   AuditLogEntry,
   CaptureErrorEvent,
   CaptureSession,
   CaptureStatsEvent,
+  DetectionRule,
   DeviceInterface,
+  ExternalIdsAvailability,
   FlowEvidence,
   FlowFilter,
   FlowRecord,
   GeoRecord,
+  HostBaseline,
   HostDashboardSnapshot,
+  IdsImportResult,
   InventoryAsset,
   L2DiscoveryEvent,
   LanDiscoverySnapshot,
@@ -160,6 +167,54 @@ export const netpathApi = {
 
   listDeviceInterfaces(deviceId: string): Promise<DeviceInterface[]> {
     return invoke<DeviceInterface[]>("list_device_interfaces", { deviceId });
+  },
+
+  listAlerts(filter: AlertFilter | null = null): Promise<AlertRecord[]> {
+    return invoke<AlertRecord[]>("list_alerts", { filter });
+  },
+
+  updateAlertStatus(
+    alertId: string,
+    status: AlertStatus,
+    analystNote: string | null = null,
+  ): Promise<AlertRecord> {
+    return invoke<AlertRecord>("update_alert_status", {
+      alertId,
+      status,
+      analystNote,
+    });
+  },
+
+  runDetectionScan(sessionId: string | null = null): Promise<AlertRecord[]> {
+    return invoke<AlertRecord[]>("run_detection_scan", { sessionId });
+  },
+
+  listDetectionRules(): Promise<DetectionRule[]> {
+    return invoke<DetectionRule[]>("list_detection_rules");
+  },
+
+  setDetectionRuleEnabled(ruleId: string, enabled: boolean): Promise<DetectionRule> {
+    return invoke<DetectionRule>("set_detection_rule_enabled", { ruleId, enabled });
+  },
+
+  getIdsAvailability(): Promise<ExternalIdsAvailability> {
+    return invoke<ExternalIdsAvailability>("get_ids_availability");
+  },
+
+  importIdsLogFile(
+    path: string,
+    engine: string | null = null,
+    sessionId: string | null = null,
+  ): Promise<IdsImportResult> {
+    return invoke<IdsImportResult>("import_ids_log_file", { path, engine, sessionId });
+  },
+
+  runExternalIdsOnSession(engine: string, sessionId: string): Promise<IdsImportResult> {
+    return invoke<IdsImportResult>("run_external_ids_on_session", { engine, sessionId });
+  },
+
+  listHostBaselines(): Promise<HostBaseline[]> {
+    return invoke<HostBaseline[]>("list_host_baselines");
   },
 
   onCaptureStats(handler: (ev: CaptureStatsEvent) => void): Promise<UnlistenFn> {

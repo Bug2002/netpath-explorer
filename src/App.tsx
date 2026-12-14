@@ -10,9 +10,11 @@ import {
   Network,
   Radar,
   Settings,
+  ShieldAlert,
   X,
 } from "lucide-react";
 import { netpathApi } from "./api/tauri";
+import { AlertCenterView } from "./components/AlertCenterView";
 import { ConnectionsView } from "./components/ConnectionsView";
 import { EvidenceMicroscopeDrawer } from "./components/EvidenceMicroscopeDrawer";
 import { GlobalMapView } from "./components/GlobalMapView";
@@ -26,12 +28,17 @@ import { TopStatusRail } from "./components/TopStatusRail";
 import type {
   AdapterCaptureConfig,
   AdapterInfo,
+  AlertRecord,
+  AlertStatus,
   AppSettings,
   AuditLogEntry,
   CaptureSession,
+  DetectionRule,
+  ExternalIdsAvailability,
   FlowEvidence,
   FlowFilter,
   FlowRecord,
+  HostBaseline,
   HostDashboardSnapshot,
   InventoryAsset,
   L2DiscoveryEvent,
@@ -49,6 +56,7 @@ import type {
 type ScreenTab =
   | "monitor"
   | "connections"
+  | "alerts"
   | "infrastructure"
   | "inventory"
   | "topology"
@@ -98,6 +106,14 @@ export function App() {
   const [pollingTargetId, setPollingTargetId] = useState<string | null>(null);
   const [importingInventory, setImportingInventory] = useState(false);
   const [savingSnmpTarget, setSavingSnmpTarget] = useState(false);
+
+  const [alerts, setAlerts] = useState<AlertRecord[]>([]);
+  const [detectionRules, setDetectionRules] = useState<DetectionRule[]>([]);
+  const [hostBaselines, setHostBaselines] = useState<HostBaseline[]>([]);
+  const [idsAvailability, setIdsAvailability] = useState<ExternalIdsAvailability | null>(null);
+  const [isScanningAlerts, setIsScanningAlerts] = useState(false);
+  const [isImportingIdsLog, setIsImportingIdsLog] = useState(false);
+  const [isRunningExternalIds, setIsRunningExternalIds] = useState(false);
 
   const effectiveSessionId = selectedSessionId ?? snapshot?.session?.session_id ?? null;
 
@@ -317,7 +333,25 @@ export function App() {
     setLastSnmpPoll(null);
     await refreshCoreViews();
     await refreshInventoryState();
+    await refreshStage4State();
   };
+
+  const refreshStage4State = useCallback(async () => {
+    const [alertList, ruleList, baselineList, avail] = await Promise.all([
+      netpathApi.listAlerts({ session_id: effectiveSessionId, limit: 500 }).catch(() => []),
+      netpathApi.listDetectionRules().catch(() => []),
+      netpathApi.listHostBaselines().catch(() => []),
+      netpathApi.getIdsAvailability().catch(() => null),
+    ]);
+    setAlerts(alertList);
+    setDetectionRules(ruleList);
+    setHostBaselines(baselineList);
+    if (avail) setIdsAvailability(avail);
+  }, [effectiveSessionId]);
+
+  useEffect(() => {
+    void refreshStage4State();
+  }, [refreshStage4State, activeTab, sessions.length]);
 
   const refreshInventoryState = useCallback(async () => {
     const [l2, targets, assets, topo] = await Promise.all([
@@ -475,9 +509,89 @@ export function App() {
     }
   };
 
-  const navItems: { id: ScreenTab; label: string; icon: typeof Activity }[] = [
+  const handleRunDetectionScan = async () => {
+    setIsScanningAlerts(true);
+    setBannerError(null);
+    try {
+      await netpathApi.runDetectionScan(effectiveSessionId);
+      await refreshStage4State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsScanningAlerts(false);
+    }
+  };
+
+  const handleUpdateAlertStatus = async (
+    alertId: string,
+    status: AlertStatus,
+    note: string | null,
+  ) => {
+    setBannerError(null);
+    try {
+      await netpathApi.updateAlertStatus(alertId, status, note);
+      await refreshStage4State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handleToggleRule = async (ruleId: string, enabled: boolean) => {
+    setBannerError(null);
+    try {
+      await netpathApi.setDetectionRuleEnabled(ruleId, enabled);
+      await refreshStage4State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    }
+  };
+
+  const handleImportIdsLog = async (path: string, engine: string | null) => {
+    setIsImportingIdsLog(true);
+    setBannerError(null);
+    try {
+      const res = await netpathApi.importIdsLogFile(path, engine, effectiveSessionId);
+      await refreshStage4State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+      if (res.alerts_imported === 0 && res.skipped_lines > 0) {
+        setBannerError(
+          `Imported 0 alerts (${res.skipped_lines} malformed/skipped lines). Verify log format.`,
+        );
+      }
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsImportingIdsLog(false);
+    }
+  };
+
+  const handleRunExternalIds = async (engine: "suricata" | "zeek") => {
+    if (!effectiveSessionId) return;
+    setIsRunningExternalIds(true);
+    setBannerError(null);
+    try {
+      await netpathApi.runExternalIdsOnSession(engine, effectiveSessionId);
+      await refreshStage4State();
+      await netpathApi.listAuditLogs(200).then(setAuditLogs);
+    } catch (err) {
+      setBannerError(String(err));
+    } finally {
+      setIsRunningExternalIds(false);
+    }
+  };
+
+  const openAlertCount = alerts.filter((a) => a.status === "open").length;
+  const activeSessionHasPcap = Boolean(
+    sessions.find((s) => s.session_id === effectiveSessionId)?.source_file_path,
+  );
+
+  const navItems: { id: ScreenTab; label: string; icon: typeof Activity; badge?: number }[] = [
     { id: "monitor", label: "Live Monitor", icon: Activity },
     { id: "connections", label: "Connections", icon: Network },
+    { id: "alerts", label: "Alerts", icon: ShieldAlert, badge: openAlertCount },
     { id: "infrastructure", label: "Infrastructure", icon: Radar },
     { id: "inventory", label: "Inventory", icon: Boxes },
     { id: "topology", label: "Topology Graph", icon: GitFork },
@@ -541,7 +655,12 @@ export function App() {
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                {item.label}
+                <span className="flex-1 truncate">{item.label}</span>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold text-amber-200">
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -574,6 +693,32 @@ export function App() {
                 void handleTraceTarget(ip, port, fid ?? null).catch((err) =>
                   setBannerError(String(err)),
                 );
+              }}
+            />
+          )}
+
+          {activeTab === "alerts" && (
+            <AlertCenterView
+              alerts={alerts}
+              rules={detectionRules}
+              baselines={hostBaselines}
+              idsAvailability={idsAvailability}
+              sysmonStatus={snapshot?.sensor_stats.sysmon_status ?? "Unknown"}
+              selectedSessionId={effectiveSessionId}
+              hasSessionPcap={activeSessionHasPcap}
+              scanning={isScanningAlerts}
+              importingLog={isImportingIdsLog}
+              runningExternalIds={isRunningExternalIds}
+              onRunScan={handleRunDetectionScan}
+              onUpdateAlertStatus={handleUpdateAlertStatus}
+              onToggleRule={handleToggleRule}
+              onImportIdsLog={handleImportIdsLog}
+              onRunExternalIds={handleRunExternalIds}
+              onRefresh={refreshStage4State}
+              onInspectFlow={(flowId) => void handleSelectFlow(flowId)}
+              onInspectPackets={(flowId) => {
+                setPacketFilter({ flow_id: flowId, limit: 200, offset: 0 });
+                setActiveTab("packets");
               }}
             />
           )}

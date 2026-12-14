@@ -258,6 +258,9 @@ export interface AppSettings {
   ripe_atlas_api_key: string | null;
   traceroute_max_hops: number;
   traceroute_timeout_ms: number;
+  suricata_path_override?: string | null;
+  zeek_path_override?: string | null;
+  suricata_rules_path?: string | null;
 }
 
 export type PacketReadResult =
@@ -523,6 +526,97 @@ export interface InventoryAsset {
   owner: string | null;
   notes: string | null;
   imported_at_ns: number;
+}
+
+export type AlertSeverity = "info" | "low" | "medium" | "high" | "critical";
+
+export type AlertStatus = "open" | "confirmed" | "benign" | "resolved";
+
+export type AlertSource =
+  | "native_rule"
+  | "behavioral"
+  | "sysmon"
+  | "suricata"
+  | "zeek";
+
+export interface MitreMapping {
+  tactic: string;
+  technique_id: string;
+  technique_name: string;
+}
+
+export interface DetectionRule {
+  rule_id: string;
+  name: string;
+  category: string;
+  description: string;
+  severity: AlertSeverity;
+  enabled: boolean;
+  mitre: MitreMapping | null;
+  source: AlertSource;
+}
+
+export interface AlertRecord {
+  alert_id: string;
+  session_id: string | null;
+  fingerprint: string;
+  title: string;
+  description: string;
+  severity: AlertSeverity;
+  status: AlertStatus;
+  source: AlertSource;
+  rule_id: string;
+  mitre: MitreMapping | null;
+  confidence: Confidence;
+  src_ip: string | null;
+  dst_ip: string | null;
+  dst_port: number | null;
+  protocol: string | null;
+  process_id: number | null;
+  process_name: string | null;
+  flow_ids: string[];
+  packet_ids: string[];
+  dns_ids: string[];
+  conflict_ids: string[];
+  evidence_summary: string;
+  analyst_note: string | null;
+  observed_at_ns: number;
+  updated_at_ns: number;
+}
+
+export interface AlertFilter {
+  session_id?: string | null;
+  severity?: AlertSeverity | null;
+  status?: AlertStatus | null;
+  source?: AlertSource | null;
+  search?: string | null;
+  limit?: number | null;
+}
+
+export interface HostBaseline {
+  baseline_key: string;
+  host_ip: string;
+  flow_count: number;
+  avg_bytes_tx: number;
+  max_bytes_tx: number;
+  known_dst_ips: string[];
+  updated_at_ns: number;
+}
+
+export interface ExternalIdsAvailability {
+  suricata_available: boolean;
+  suricata_path: string | null;
+  suricata_status: string;
+  zeek_available: boolean;
+  zeek_path: string | null;
+  zeek_status: string;
+}
+
+export interface IdsImportResult {
+  source: AlertSource;
+  alerts_imported: number;
+  skipped_lines: number;
+  alerts: AlertRecord[];
 }
 
 export interface GeoRecord {

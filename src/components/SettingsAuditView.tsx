@@ -539,6 +539,108 @@ export function SettingsAuditView({
         </div>
       </section>
 
+      {/* Optional External IDS Binaries (Suricata / Zeek) */}
+      <section className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs space-y-3">
+        <div>
+          <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
+            <Shield className="h-4 w-4 text-amber-300" />
+            Optional External IDS Paths (Suricata / Zeek)
+          </h3>
+          <p className="text-slate-400">
+            Native Rust detectors run unprivileged without extra installs. Configure local Suricata or Zeek paths only if installed on this machine.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          <label className="block">
+            <span className="text-slate-400">Suricata Executable Override</span>
+            <div className="mt-1 flex gap-1.5">
+              <input
+                type="text"
+                value={draft.suricata_path_override ?? ""}
+                onChange={(e) =>
+                  setDraft({ ...draft, suricata_path_override: e.target.value || null })
+                }
+                placeholder="Auto-detect PATH / Program Files"
+                className="min-w-0 flex-1 rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  void open({ multiple: false, title: "Select suricata.exe" }).then((sel) => {
+                    if (typeof sel === "string") {
+                      setDraft({ ...draft, suricata_path_override: sel });
+                    }
+                  });
+                }}
+                className="rounded border border-[#243447] bg-[#0B1016] px-2 text-slate-300 hover:bg-[#16202C]"
+                title="Browse suricata.exe"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </label>
+
+          <label className="block">
+            <span className="text-slate-400">Suricata Rules Path (Optional)</span>
+            <div className="mt-1 flex gap-1.5">
+              <input
+                type="text"
+                value={draft.suricata_rules_path ?? ""}
+                onChange={(e) =>
+                  setDraft({ ...draft, suricata_rules_path: e.target.value || null })
+                }
+                placeholder="e.g. C:\Suricata\rules\emerging-all.rules"
+                className="min-w-0 flex-1 rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  void open({ multiple: false, title: "Select Suricata rules file" }).then((sel) => {
+                    if (typeof sel === "string") {
+                      setDraft({ ...draft, suricata_rules_path: sel });
+                    }
+                  });
+                }}
+                className="rounded border border-[#243447] bg-[#0B1016] px-2 text-slate-300 hover:bg-[#16202C]"
+                title="Browse rules file"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </label>
+
+          <label className="block">
+            <span className="text-slate-400">Zeek Executable Override</span>
+            <div className="mt-1 flex gap-1.5">
+              <input
+                type="text"
+                value={draft.zeek_path_override ?? ""}
+                onChange={(e) =>
+                  setDraft({ ...draft, zeek_path_override: e.target.value || null })
+                }
+                placeholder="Auto-detect PATH / Program Files"
+                className="min-w-0 flex-1 rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 font-mono-tabular text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  void open({ multiple: false, title: "Select zeek.exe" }).then((sel) => {
+                    if (typeof sel === "string") {
+                      setDraft({ ...draft, zeek_path_override: sel });
+                    }
+                  });
+                }}
+                className="rounded border border-[#243447] bg-[#0B1016] px-2 text-slate-300 hover:bg-[#16202C]"
+                title="Browse zeek.exe"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </label>
+        </div>
+      </section>
+
       {/* Audit Logs */}
       <section className="rounded-lg border border-[#1E2B3A] bg-[#121923] p-4 text-xs">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
