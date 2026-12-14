@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 
 use netpath_core::{
-    AdapterCaptureConfig, AdapterInfo, AppSettings, AuditLogEntry, CaptureSession, CoreError,
-    DeviceInterface, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, InventoryAsset,
-    L2DiscoveryEvent, LanDiscoverySnapshot, PacketFilter, PacketRecord, RouteTrace,
-    SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SubmarineCable, TopologyGraph,
+    AdapterCaptureConfig, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AppSettings,
+    AuditLogEntry, CaptureSession, CoreError, DetectionRule, DeviceInterface,
+    ExternalIdsAvailability, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, HostBaseline,
+    IdsImportResult, InventoryAsset, L2DiscoveryEvent, LanDiscoverySnapshot, PacketFilter,
+    PacketRecord, RouteTrace, SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SubmarineCable,
+    TopologyGraph,
 };
 use tauri::{AppHandle, State};
 
@@ -296,4 +298,93 @@ pub async fn list_device_interfaces(
 ) -> Result<Vec<DeviceInterface>, String> {
     let st = state.inner().clone();
     run_blocking(move || st.list_device_interfaces(&device_id)).await
+}
+
+#[tauri::command]
+pub async fn list_alerts(
+    state: State<'_, AppState>,
+    filter: Option<AlertFilter>,
+) -> Result<Vec<AlertRecord>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_alerts(filter)).await
+}
+
+#[tauri::command]
+pub async fn update_alert_status(
+    state: State<'_, AppState>,
+    alert_id: String,
+    status: AlertStatus,
+    analyst_note: Option<String>,
+) -> Result<AlertRecord, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.update_alert_status(&alert_id, status, analyst_note.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn run_detection_scan(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+) -> Result<Vec<AlertRecord>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.run_detection_scan(session_id.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn list_detection_rules(
+    state: State<'_, AppState>,
+) -> Result<Vec<DetectionRule>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_detection_rules()).await
+}
+
+#[tauri::command]
+pub async fn set_detection_rule_enabled(
+    state: State<'_, AppState>,
+    rule_id: String,
+    enabled: bool,
+) -> Result<DetectionRule, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.set_detection_rule_enabled(&rule_id, enabled)).await
+}
+
+#[tauri::command]
+pub async fn get_ids_availability(
+    state: State<'_, AppState>,
+) -> Result<ExternalIdsAvailability, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.get_ids_availability()).await
+}
+
+#[tauri::command]
+pub async fn import_ids_log_file(
+    state: State<'_, AppState>,
+    path: String,
+    engine: Option<String>,
+    session_id: Option<String>,
+) -> Result<IdsImportResult, String> {
+    let st = state.inner().clone();
+    run_blocking(move || {
+        st.import_ids_log_file(&PathBuf::from(path), engine.as_deref(), session_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn run_external_ids_on_session(
+    state: State<'_, AppState>,
+    engine: String,
+    session_id: String,
+) -> Result<IdsImportResult, String> {
+    state
+        .run_external_ids_on_session(engine, session_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_host_baselines(
+    state: State<'_, AppState>,
+) -> Result<Vec<HostBaseline>, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.list_host_baselines()).await
 }

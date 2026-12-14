@@ -53,6 +53,15 @@ pub fn run() {
             commands::import_inventory_file,
             commands::list_inventory_assets,
             commands::list_device_interfaces,
+            commands::list_alerts,
+            commands::update_alert_status,
+            commands::run_detection_scan,
+            commands::list_detection_rules,
+            commands::set_detection_rule_enabled,
+            commands::get_ids_availability,
+            commands::import_ids_log_file,
+            commands::run_external_ids_on_session,
+            commands::list_host_baselines,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build NETPATH EXPLORER Tauri application");

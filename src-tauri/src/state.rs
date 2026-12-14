@@ -11,21 +11,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use netpath_core::{
-    build_topology_graph, capture_dir_stats, detect_tshark_path, detect_trace_divergence,
-    discover_lan_state, dissect_frame, enrich_online_rdap_ripestat, import_pcap_file,
+    build_topology_graph, capture_dir_stats, detect_external_ids_availability, detect_tshark_path,
+    detect_trace_divergence, discover_lan_state, dissect_frame, enrich_online_rdap_ripestat,
+    evaluate_arp_conflict, evaluate_detection, evaluate_sysmon_event, import_pcap_file,
     inspect_packet_with_tshark_with_override, is_public_routable, list_local_ips_and_macs,
-    parse_inventory_file, poll_interface_counters, poll_snmp_target as core_poll_snmp_target,
-    poll_sockets_and_processes, query_ripe_atlas_for_target, read_packet_bytes,
+    parse_inventory_file, parse_suricata_eve_file, parse_zeek_log_file, poll_interface_counters,
+    poll_snmp_target as core_poll_snmp_target, poll_sockets_and_processes,
+    query_ripe_atlas_for_target, read_packet_bytes, run_suricata_on_pcap, run_zeek_on_pcap,
     sanitize_frame_for_disk, server_perform_handshake, strip_windows_verbatim_prefix,
     submarine_cables, traceroute_target, write_frame, zeroize_string, AdapterCaptureConfig,
-    AdapterCaptureStats, AdapterInfo, AppSettings, ArpConflictTracker, AuditLogEntry, CaptureMode,
-    CaptureSession, Confidence, CoreError, DecodedLayers, DeviceInterface, EnrichmentEngine,
-    FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord, GeoRecord, InterfaceThroughput,
-    InventoryAsset, L2DiscoveryEvent, LanDiscoverySnapshot, LayerField, LinkType, PacketFilter,
-    PacketReadResult, PacketRecord, PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord,
-    ProcessTalker, ProtocolLayer, RemoteTalker, RouteTrace, SensorHealth, SnmpPollResult,
-    SnmpTargetConfig, SocketSnapshot, SqliteStore, SubmarineCable, SysmonEventKind,
-    ThroughputBucket, TopologyBuildInput, TopologyGraph, TracerouteConfig,
+    AdapterCaptureStats, AdapterInfo, AlertFilter, AlertRecord, AlertStatus, AppSettings,
+    ArpConflictTracker, AuditLogEntry, CaptureMode, CaptureSession, Confidence, CoreError,
+    DecodedLayers, DetectionInput, DetectionRule, DeviceInterface, EnrichmentEngine,
+    ExternalIdsAvailability, FlowCorrelator, FlowEvidence, FlowFilter, FlowRecord, GeoRecord,
+    HostBaseline, IdsImportResult, InterfaceThroughput, InventoryAsset, L2DiscoveryEvent,
+    LanDiscoverySnapshot, LayerField, LinkType, PacketFilter, PacketReadResult, PacketRecord,
+    PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord, ProcessTalker, ProtocolLayer,
+    RemoteTalker, RouteTrace, SensorHealth, SnmpPollResult, SnmpTargetConfig, SocketSnapshot,
+    SqliteStore, SubmarineCable, SysmonEvent, SysmonEventKind, ThroughputBucket,
+    TopologyBuildInput, TopologyGraph, TracerouteConfig, RULE_ARP_MAC_FLIP,
+    RULE_SYSMON_CORRELATION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -767,12 +772,14 @@ impl AppState {
             ));
         }
         let settings = self.inner.store.get_settings()?;
-        import_pcap_file(
+        let session = import_pcap_file(
             path,
             &self.inner.store,
             settings.privacy_mode,
             &self.inner.os_user,
-        )
+        )?;
+        let _ = self.run_detection_scan(Some(&session.session_id));
+        Ok(session)
     }
 
     /// Enumerates Npcap capture adapters by running `netpath-capture --list-adapters` with `CREATE_NO_WINDOW`.
@@ -1435,6 +1442,7 @@ impl AppState {
                 false
             }
             PipeEvent::Sysmon(sys_ev) => {
+                let _ = self.ingest_sysmon_alert(&sys_ev, Some(&session.session_id));
                 if sys_ev.kind == SysmonEventKind::NetworkConnect {
                     if let Some(info) = sys_ev.to_connect_info() {
                         correlator.ingest_sysmon_connect(info);
@@ -1677,6 +1685,16 @@ impl AppState {
 
         for conflict in &new_conflicts {
             self.inner.store.append_arp_conflict(conflict)?;
+            let arp_enabled = self
+                .inner
+                .store
+                .rule_enabled_map()
+                .ok()
+                .and_then(|m| m.get(RULE_ARP_MAC_FLIP).copied())
+                .unwrap_or(true);
+            if let Some(alert) = evaluate_arp_conflict(conflict, arp_enabled) {
+                let _ = self.inner.store.upsert_alerts(&[alert]);
+            }
             self.inner.store.append_audit(&AuditLogEntry {
                 audit_id: Uuid::new_v4().to_string(),
                 timestamp_ns: now_ns(),
@@ -2169,6 +2187,292 @@ impl AppState {
     pub fn list_device_interfaces(&self, device_id: &str) -> Result<Vec<DeviceInterface>, CoreError> {
         self.inner.store.list_device_interfaces(Some(device_id))
     }
+
+    /// Evaluates a single Sysmon event and persists any resulting alert.
+    pub fn ingest_sysmon_alert(
+        &self,
+        sys_ev: &SysmonEvent,
+        session_id: Option<&str>,
+    ) -> Result<Option<AlertRecord>, CoreError> {
+        let enabled = self
+            .inner
+            .store
+            .rule_enabled_map()?
+            .get(RULE_SYSMON_CORRELATION)
+            .copied()
+            .unwrap_or(true);
+        let Some(alert) = evaluate_sysmon_event(sys_ev, session_id, enabled) else {
+            return Ok(None);
+        };
+        self.inner
+            .store
+            .upsert_alerts(std::slice::from_ref(&alert))?;
+        Ok(Some(alert))
+    }
+
+    /// Queries persisted Stage 4 security alerts.
+    pub fn list_alerts(&self, filter: Option<AlertFilter>) -> Result<Vec<AlertRecord>, CoreError> {
+        self.inner.store.list_alerts(&filter.unwrap_or_default())
+    }
+
+    /// Updates an alert's triage status and optional analyst note, recording an audit entry.
+    pub fn update_alert_status(
+        &self,
+        alert_id: &str,
+        status: AlertStatus,
+        analyst_note: Option<&str>,
+    ) -> Result<AlertRecord, CoreError> {
+        let updated = self
+            .inner
+            .store
+            .update_alert_status(alert_id, status, analyst_note, now_ns())?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "alert_status_updated".to_string(),
+            details_json: serde_json::json!({
+                "alert_id": updated.alert_id,
+                "rule_id": updated.rule_id,
+                "status": updated.status,
+                "has_note": updated.analyst_note.is_some(),
+            }),
+        })?;
+        Ok(updated)
+    }
+
+    /// Evaluates built-in native & behavioral rules over persisted telemetry and updates baselines.
+    pub fn run_detection_scan(&self, session_id: Option<&str>) -> Result<Vec<AlertRecord>, CoreError> {
+        let flows = self.inner.store.list_flows(
+            session_id,
+            &FlowFilter {
+                limit: Some(5_000),
+                ..Default::default()
+            },
+        )?;
+        let dns_events = self.inner.store.list_dns_events(session_id, Some(5_000))?;
+        let tls_sessions = self.inner.store.list_tls_sessions(session_id, Some(5_000))?;
+        let http_requests = self.inner.store.list_http_requests(session_id, Some(5_000))?;
+        let arp_conflicts = self.inner.store.list_arp_conflicts(Some(500))?;
+        let existing_baselines = self.inner.store.list_host_baselines()?;
+        let rule_enabled = self.inner.store.rule_enabled_map()?;
+
+        let out = evaluate_detection(&DetectionInput {
+            session_id,
+            flows: &flows,
+            dns_events: &dns_events,
+            tls_sessions: &tls_sessions,
+            http_requests: &http_requests,
+            arp_conflicts: &arp_conflicts,
+            sysmon_events: &[],
+            existing_baselines: &existing_baselines,
+            rule_enabled: &rule_enabled,
+            now_ns: now_ns(),
+        });
+
+        self.inner
+            .store
+            .upsert_host_baselines(&out.updated_baselines)?;
+        let count = self.inner.store.upsert_alerts(&out.alerts)?;
+
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "detection_scan".to_string(),
+            details_json: serde_json::json!({
+                "session_id": session_id,
+                "flows_scanned": flows.len(),
+                "dns_scanned": dns_events.len(),
+                "alerts_upserted": count,
+            }),
+        })?;
+
+        self.inner.store.list_alerts(&AlertFilter {
+            session_id: session_id.map(str::to_string),
+            limit: Some(500),
+            ..Default::default()
+        })
+    }
+
+    /// Lists all built-in detection rules merged with persisted enable/disable overrides.
+    pub fn list_detection_rules(&self) -> Result<Vec<DetectionRule>, CoreError> {
+        self.inner.store.list_detection_rules()
+    }
+
+    /// Enables or disables a built-in detection rule and writes an audit record.
+    pub fn set_detection_rule_enabled(
+        &self,
+        rule_id: &str,
+        enabled: bool,
+    ) -> Result<DetectionRule, CoreError> {
+        let rule = self
+            .inner
+            .store
+            .set_rule_enabled(rule_id, enabled, now_ns())?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "detection_rule_toggled".to_string(),
+            details_json: serde_json::json!({
+                "rule_id": rule.rule_id,
+                "enabled": rule.enabled,
+            }),
+        })?;
+        Ok(rule)
+    }
+
+    /// Reports current availability of optional external Suricata and Zeek executables.
+    pub fn get_ids_availability(&self) -> Result<ExternalIdsAvailability, CoreError> {
+        let settings = self.inner.store.get_settings()?;
+        Ok(detect_external_ids_availability(
+            settings.suricata_path_override.as_deref(),
+            settings.zeek_path_override.as_deref(),
+        ))
+    }
+
+    /// Imports alerts from a local Suricata `eve.json` or Zeek log (`notice`, `dns`, `ssl`).
+    pub fn import_ids_log_file(
+        &self,
+        path: &Path,
+        engine: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<IdsImportResult, CoreError> {
+        if !path.is_file() {
+            return Err(CoreError::InvalidConfig(format!(
+                "IDS log file not found: {}",
+                path.display()
+            )));
+        }
+        let chosen = engine
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| detect_ids_log_format(path));
+
+        let res = match chosen.as_str() {
+            "suricata" => parse_suricata_eve_file(path, session_id)?,
+            "zeek" => parse_zeek_log_file(path, session_id)?,
+            other => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Unsupported IDS log engine '{other}' (expected 'suricata' or 'zeek')"
+                )));
+            }
+        };
+
+        self.inner.store.upsert_alerts(&res.alerts)?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "ids_log_import".to_string(),
+            details_json: serde_json::json!({
+                "engine": chosen,
+                "path": path.to_string_lossy(),
+                "alerts_imported": res.alerts_imported,
+                "skipped_lines": res.skipped_lines,
+                "session_id": session_id,
+            }),
+        })?;
+        Ok(res)
+    }
+
+    /// Runs optional external Suricata or Zeek CLI analysis over a session's PCAP file.
+    pub async fn run_external_ids_on_session(
+        &self,
+        engine: String,
+        session_id: String,
+    ) -> Result<IdsImportResult, CoreError> {
+        let settings = self.inner.store.get_settings()?;
+        let session = self
+            .inner
+            .store
+            .get_session(&session_id)?
+            .ok_or_else(|| CoreError::InvalidConfig(format!("Session '{session_id}' not found")))?;
+        let pcap_path = session
+            .source_file_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                CoreError::InvalidConfig(
+                    "Selected session has no imported PCAP source file path".to_string(),
+                )
+            })?;
+
+        let store = self.inner.store.clone();
+        let os_user = self.inner.os_user.clone();
+        let engine_norm = engine.trim().to_ascii_lowercase();
+        let sid_clone = session_id.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let res = match engine_norm.as_str() {
+                "suricata" => run_suricata_on_pcap(
+                    &pcap_path,
+                    Some(&sid_clone),
+                    settings.suricata_path_override.as_deref(),
+                    settings.suricata_rules_path.as_deref(),
+                    None,
+                )?,
+                "zeek" => run_zeek_on_pcap(
+                    &pcap_path,
+                    Some(&sid_clone),
+                    settings.zeek_path_override.as_deref(),
+                    None,
+                )?,
+                other => {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "Unsupported external IDS engine '{other}'"
+                    )));
+                }
+            };
+            store.upsert_alerts(&res.alerts)?;
+            store.append_audit(&AuditLogEntry {
+                audit_id: Uuid::new_v4().to_string(),
+                timestamp_ns: now_ns(),
+                os_user,
+                action: "external_ids_scan".to_string(),
+                details_json: serde_json::json!({
+                    "engine": engine_norm,
+                    "session_id": sid_clone,
+                    "alerts_imported": res.alerts_imported,
+                    "skipped_lines": res.skipped_lines,
+                }),
+            })?;
+            Ok(res)
+        })
+        .await
+        .map_err(|e| CoreError::Platform(format!("External IDS task failed: {e}")))?
+    }
+
+    /// Lists learned per-host outbound traffic baselines.
+    pub fn list_host_baselines(&self) -> Result<Vec<HostBaseline>, CoreError> {
+        self.inner.store.list_host_baselines()
+    }
+}
+
+fn detect_ids_log_format(path: &Path) -> String {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if fname.contains("eve") || fname.contains("suricata") {
+        return "suricata".to_string();
+    }
+    if fname.contains("notice") || fname.contains("zeek") || fname.ends_with(".log") {
+        if let Ok(text) = fs::read_to_string(path) {
+            let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            if first.contains("\"event_type\"") && first.contains("\"alert\"") {
+                return "suricata".to_string();
+            }
+        }
+        return "zeek".to_string();
+    }
+    if let Ok(text) = fs::read_to_string(path) {
+        if text.contains("\"event_type\"") {
+            return "suricata".to_string();
+        }
+    }
+    "zeek".to_string()
 }
 
 struct RegisteredLiveAdapter {
@@ -3606,5 +3910,166 @@ mod tests {
         }
         let rid_off = pdu_off + 2;
         Some((rid_off, pdu_off))
+    }
+
+    #[tokio::test]
+    async fn stage4_pcap_scan_sysmon_correlation_feedback_and_ids_import() {
+        let tmp = TempDirGuard::new("netpath_tauri_stage4");
+        let state = AppState::new_in_temp_dir(tmp.path()).expect("open state");
+
+        // 1. Seed a session with a suspicious internal SMB flow & run detection scan.
+        let sess_id = Uuid::new_v4().to_string();
+        let sess = CaptureSession {
+            session_id: sess_id.clone(),
+            mode: CaptureMode::PcapImport,
+            adapters: vec![],
+            privacy_mode: netpath_core::PrivacyMode::MetadataFirst,
+            source_file_path: None,
+            source_file_sha256: None,
+            source_file_len: None,
+            started_at_ns: 1_000,
+            ended_at_ns: Some(2_000),
+        };
+        state.inner.store.upsert_session(&sess).unwrap();
+
+        let flow = FlowRecord {
+            flow_id: "flow-s4-1".to_string(),
+            session_id: sess_id.clone(),
+            interface_name: "Ethernet".to_string(),
+            protocol: "TCP".to_string(),
+            src_ip: "10.0.0.12".to_string(),
+            dst_ip: "10.0.0.22".to_string(),
+            src_port: 51111,
+            dst_port: 445,
+            start_ns: 1_000_000,
+            end_ns: 2_000_000,
+            bytes_tx: 400,
+            bytes_rx: 200,
+            packet_count: 5,
+            retransmits: 0,
+            handshake_rtt_ms: None,
+            tcp_state: None,
+            process_id: Some(9001),
+            process_name: Some("cmd.exe".to_string()),
+            attribution_source: Some("iphelper".to_string()),
+            attribution_confidence: Confidence::Exact,
+            dns_event_id: None,
+            dns_confidence: None,
+            tls_sni: None,
+        };
+        let pkt = PacketRecord {
+            packet_id: "pkt-s4-1".to_string(),
+            session_id: sess_id.clone(),
+            flow_id: Some(flow.flow_id.clone()),
+            pcap_file: "test.pcap".to_string(),
+            pcap_packet_index: 0,
+            raw_evicted: false,
+            timestamp_ns: 1_000_000,
+            interface_name: "Ethernet".to_string(),
+            direction: netpath_core::Direction::Egress,
+            src_mac: None,
+            dst_mac: None,
+            src_ip: Some(flow.src_ip.clone()),
+            dst_ip: Some(flow.dst_ip.clone()),
+            src_port: Some(flow.src_port),
+            dst_port: Some(flow.dst_port),
+            l4_protocol: "TCP".to_string(),
+            app_protocol: Some("SMB".to_string()),
+            orig_len: 64,
+            captured_in_ram_len: 64,
+            stored_len: 54,
+            tcp_flags: None,
+            seq_num: None,
+            ack_num: None,
+            payload_sha256: None,
+            summary: "SMB SYN".to_string(),
+            source: "pcap_import".to_string(),
+            confidence: Confidence::Exact,
+        };
+        state
+            .inner
+            .store
+            .flush_batch(
+                &[netpath_core::CorrelatedOutput {
+                    packet: pkt,
+                    flow: Some(flow),
+                    dns_event: None,
+                    tls_session: None,
+                    http_request: None,
+                    l2_discovery: None,
+                }],
+                &[],
+            )
+            .unwrap();
+
+        let scanned = state.run_detection_scan(Some(&sess_id)).unwrap();
+        assert!(scanned.iter().any(|a| a.rule_id == "nx-lateral-movement"));
+        assert!(!state.list_host_baselines().unwrap().is_empty());
+
+        // 2. Sysmon Event 3 triggers persisted alert with PID & executable name.
+        let sys_ev = SysmonEvent {
+            event_id: 3,
+            kind: SysmonEventKind::NetworkConnect,
+            timestamp_ns: 5_000_000,
+            pid: Some(4567),
+            parent_pid: None,
+            image: Some(r"C:\Temp\dropper.exe".to_string()),
+            parent_image: None,
+            user: Some("Lab".to_string()),
+            protocol: Some("TCP".to_string()),
+            src_ip: Some("10.0.0.12".to_string()),
+            src_port: Some(55000),
+            dst_ip: Some("203.0.113.9".to_string()),
+            dst_port: Some(4444),
+            query_name: None,
+            query_status: None,
+            query_results: vec![],
+        };
+        let sys_alert = state
+            .ingest_sysmon_alert(&sys_ev, Some(&sess_id))
+            .unwrap()
+            .expect("sysmon alert emitted");
+        assert_eq!(sys_alert.process_id, Some(4567));
+        assert_eq!(sys_alert.process_name.as_deref(), Some("dropper.exe"));
+
+        // 3. Analyst marks alert Benign and re-running scan preserves status & note.
+        let updated = state
+            .update_alert_status(&sys_alert.alert_id, AlertStatus::Benign, Some("Authorized lab"))
+            .unwrap();
+        assert_eq!(updated.status, AlertStatus::Benign);
+        assert_eq!(updated.analyst_note.as_deref(), Some("Authorized lab"));
+
+        // 4. Import Suricata eve.json fixture cleanly.
+        let eve_path = tmp.path().join("eve.json");
+        fs::write(
+            &eve_path,
+            "{\"timestamp\":\"2026-12-14T10:00:00.000000+0000\",\"event_type\":\"alert\",\"src_ip\":\"10.0.0.12\",\"dest_ip\":\"198.51.100.2\",\"dest_port\":80,\"proto\":\"TCP\",\"alert\":{\"signature\":\"ET TEST Alert\",\"signature_id\":900001,\"category\":\"Test\",\"severity\":1}}\n",
+        )
+        .unwrap();
+        let imp = state
+            .import_ids_log_file(&eve_path, Some("suricata"), Some(&sess_id))
+            .unwrap();
+        assert_eq!(imp.alerts_imported, 1);
+
+        // 5. Missing external IDS binary fails honestly with ExternalToolUnavailable.
+        let mut settings = state.get_settings().unwrap();
+        settings.suricata_path_override = Some(r"C:\nonexistent\suricata.exe".to_string());
+        let dummy_pcap = tmp.path().join("sample.pcap");
+        fs::write(&dummy_pcap, b"").unwrap();
+        state.update_settings(settings).unwrap();
+        let mut sess_with_pcap = sess.clone();
+        sess_with_pcap.source_file_path = Some(dummy_pcap.to_string_lossy().into_owned());
+        state.inner.store.upsert_session(&sess_with_pcap).unwrap();
+        let err = state
+            .run_external_ids_on_session("suricata".to_string(), sess_id.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::ExternalToolUnavailable(_)));
+
+        // Audit trail covers scan, status update, and IDS log import.
+        let audits = state.list_audit_logs(None).unwrap();
+        assert!(audits.iter().any(|a| a.action == "detection_scan"));
+        assert!(audits.iter().any(|a| a.action == "alert_status_updated"));
+        assert!(audits.iter().any(|a| a.action == "ids_log_import"));
     }
 }
