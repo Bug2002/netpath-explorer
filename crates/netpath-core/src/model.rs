@@ -1267,6 +1267,136 @@ pub struct IdsImportResult {
     pub alerts: Vec<AlertRecord>,
 }
 
+/// Classification of an anonymizer, relay, or cloud-storage destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnonymizerKind {
+    #[default]
+    None,
+    Vpn,
+    TorExit,
+    Proxy,
+    Datacenter,
+    CloudStorage,
+    Unknown,
+}
+
+/// Imported offline anonymizer / Tor exit / VPN IP or CIDR entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnonymizerEntry {
+    pub entry_key: String,
+    pub ip_or_cidr: String,
+    pub kind: AnonymizerKind,
+    pub label: Option<String>,
+    pub source: String,
+    pub imported_at_ns: i64,
+}
+
+/// Structural role of a hop inside an ANON TRACE chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnonHopRole {
+    LocalEndpoint,
+    VirtualTunnel,
+    OuterRelay,
+    InferredRelay,
+    OpaqueBoundary,
+    FinalDestination,
+}
+
+/// Single visible, inferred, or explicitly opaque hop in an ANON TRACE report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnonTraceHop {
+    pub role: AnonHopRole,
+    pub label: String,
+    pub ip: Option<String>,
+    pub port: Option<u16>,
+    pub protocol: Option<String>,
+    pub provider: Option<String>,
+    pub asn: Option<u32>,
+    pub as_org: Option<String>,
+    pub interface_name: Option<String>,
+    pub confidence: Confidence,
+    pub evidence_note: String,
+    pub is_opaque: bool,
+}
+
+/// Process-scoped file-access metadata event (from operator-imported CSV/JSON or Sysmon Event 11 logs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAccessEvent {
+    pub event_id: String,
+    pub timestamp_ns: i64,
+    pub pid: Option<u32>,
+    pub process_name: Option<String>,
+    pub file_path: String,
+    pub action: String,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub source: String,
+}
+
+/// Multi-hop ANON TRACE visibility report (never claims to deanonymize encrypted tunnels).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnonTraceReport {
+    pub flow_id: String,
+    pub session_id: String,
+    pub detected_kind: AnonymizerKind,
+    pub tunnel_protocol: Option<String>,
+    pub virtual_adapter: Option<String>,
+    pub last_observed_host: String,
+    pub inferred_relay: Option<String>,
+    pub final_visible_destination: Option<String>,
+    pub outer_flow_id: Option<String>,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub process_id: Option<u32>,
+    pub process_name: Option<String>,
+    pub file_events: Vec<FileAccessEvent>,
+    pub unknowns: Vec<String>,
+    pub confidence: Confidence,
+    pub hops: Vec<AnonTraceHop>,
+    pub observed_at_ns: i64,
+}
+
+/// Correlated outbound transfer / potential data-leak investigation record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DataLeakIncident {
+    pub incident_id: String,
+    pub session_id: String,
+    pub flow_id: String,
+    pub title: String,
+    pub risk_level: AlertSeverity,
+    pub src_ip: String,
+    pub dst_ip: String,
+    pub dst_port: u16,
+    pub protocol: String,
+    pub sni: Option<String>,
+    pub provider: Option<String>,
+    pub anonymizer_kind: AnonymizerKind,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub duration_ms: f64,
+    pub baseline_ratio: Option<f64>,
+    pub process_id: Option<u32>,
+    pub process_name: Option<String>,
+    pub parent_process_name: Option<String>,
+    pub correlated_files: Vec<FileAccessEvent>,
+    pub dns_query: Option<String>,
+    pub unknowns: Vec<String>,
+    pub confidence: Confidence,
+    pub observed_at_ns: i64,
+}
+
+/// Filter criteria for querying correlated [`DataLeakIncident`] items.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeakReportFilter {
+    pub session_id: Option<String>,
+    pub min_bytes_tx: Option<u64>,
+    pub anonymizer_only: Option<bool>,
+    pub search: Option<String>,
+    pub limit: Option<u32>,
+}
+
 /// Complete forensic drill-down payload returned for the Evidence Microscope drawer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowEvidence {
@@ -1930,5 +2060,72 @@ mod tests {
         let import_back: IdsImportResult =
             serde_json::from_str(&serde_json::to_string(&import_res).unwrap()).unwrap();
         assert_eq!(import_back, import_res);
+    }
+
+    #[test]
+    fn stage5_models_round_trip_and_preserve_unknowns() {
+        let entry = AnonymizerEntry {
+            entry_key: "tor:198.51.100.42".to_string(),
+            ip_or_cidr: "198.51.100.42".to_string(),
+            kind: AnonymizerKind::TorExit,
+            label: Some("Tor Exit".to_string()),
+            source: "tor_exit_list".to_string(),
+            imported_at_ns: 1_000,
+        };
+        let entry_back: AnonymizerEntry =
+            serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
+        assert_eq!(entry_back, entry);
+
+        let file_ev = FileAccessEvent {
+            event_id: "fe-1".to_string(),
+            timestamp_ns: 2_000,
+            pid: Some(4242),
+            process_name: Some("curl.exe".to_string()),
+            file_path: r"C:\Users\Alice\archive.zip".to_string(),
+            action: "read".to_string(),
+            size_bytes: Some(5_000_000),
+            sha256: Some("abc123".to_string()),
+            source: "csv_import".to_string(),
+        };
+        let fe_back: FileAccessEvent =
+            serde_json::from_str(&serde_json::to_string(&file_ev).unwrap()).unwrap();
+        assert_eq!(fe_back, file_ev);
+
+        let report = AnonTraceReport {
+            flow_id: "flow-1".to_string(),
+            session_id: "sess-1".to_string(),
+            detected_kind: AnonymizerKind::Vpn,
+            tunnel_protocol: Some("WireGuard".to_string()),
+            virtual_adapter: Some("wg0".to_string()),
+            last_observed_host: "198.51.100.34".to_string(),
+            inferred_relay: None,
+            final_visible_destination: Some("203.0.113.200".to_string()),
+            outer_flow_id: Some("flow-outer".to_string()),
+            bytes_tx: 1024,
+            bytes_rx: 512,
+            process_id: Some(4242),
+            process_name: Some("curl.exe".to_string()),
+            file_events: vec![file_ev],
+            unknowns: vec!["Encrypted tunnel payload is opaque".to_string()],
+            confidence: Confidence::Verified,
+            hops: vec![AnonTraceHop {
+                role: AnonHopRole::OpaqueBoundary,
+                label: "Opaque Encrypted Tunnel".to_string(),
+                ip: None,
+                port: None,
+                protocol: Some("WireGuard".to_string()),
+                provider: None,
+                asn: None,
+                as_org: None,
+                interface_name: None,
+                confidence: Confidence::Unknown,
+                evidence_note: "No visibility past VPN endpoint".to_string(),
+                is_opaque: true,
+            }],
+            observed_at_ns: 3_000,
+        };
+        let report_back: AnonTraceReport =
+            serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+        assert_eq!(report_back, report);
     }
 }

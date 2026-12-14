@@ -15,12 +15,12 @@ use crate::correlator::CorrelatedOutput;
 use crate::detection::default_detection_rules;
 use crate::model::{
     AdapterCaptureStats, AlertFilter, AlertRecord, AlertSeverity, AlertSource, AlertStatus,
-    AppSettings, ArpConflict, AuditLogEntry, CaptureMode, CaptureSession, Confidence, CoreError,
-    DetectionRule, Device, DeviceInterface, DeviceType, Direction, DnsEvent, FlowEvidence,
-    FlowRecord, GeoRecord, HostBaseline, HttpRequest, InventoryAsset, L2DiscoveryEvent,
-    L2DiscoveryProtocol, LinkRecord, LinkStatus, MitreMapping, PacketRecord, PrivacyMode,
-    ProbeProtocol, ProcessRecord, RouteHop, RouteTrace, SensorHealth, SnmpPollResult,
-    SnmpTargetConfig, TlsSession, TopologyLayer,
+    AnonymizerEntry, AnonymizerKind, AppSettings, ArpConflict, AuditLogEntry, CaptureMode,
+    CaptureSession, Confidence, CoreError, DetectionRule, Device, DeviceInterface, DeviceType,
+    Direction, DnsEvent, FileAccessEvent, FlowEvidence, FlowRecord, GeoRecord, HostBaseline,
+    HttpRequest, InventoryAsset, L2DiscoveryEvent, L2DiscoveryProtocol, LinkRecord, LinkStatus,
+    MitreMapping, PacketRecord, PrivacyMode, ProbeProtocol, ProcessRecord, RouteHop, RouteTrace,
+    SensorHealth, SnmpPollResult, SnmpTargetConfig, TlsSession, TopologyLayer,
 };
 
 const MIN_SEGMENT_BYTES: u64 = 512;
@@ -1829,6 +1829,158 @@ impl SqliteStore {
         collect_rows(rows)
     }
 
+    /// Lists persisted process lineage records (optionally scoped to `session_id`).
+    pub fn list_processes(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<Vec<ProcessRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        if let Some(sid) = session_id {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT record_id, session_id, pid, parent_pid, exe_path,
+                            name, username, first_seen_ns, last_seen_ns, source, confidence
+                     FROM processes
+                     WHERE session_id = ?1
+                     ORDER BY pid ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![sid], row_to_process).map_err(db_err)?;
+            collect_rows(rows)
+        } else {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT record_id, session_id, pid, parent_pid, exe_path,
+                            name, username, first_seen_ns, last_seen_ns, source, confidence
+                     FROM processes
+                     ORDER BY last_seen_ns DESC
+                     LIMIT 2000",
+                )
+                .map_err(db_err)?;
+            let rows = stmt.query_map([], row_to_process).map_err(db_err)?;
+            collect_rows(rows)
+        }
+    }
+
+    /// Replaces operator-imported anonymizer / Tor exit / VPN entries atomically.
+    pub fn replace_anonymizer_entries(
+        &self,
+        entries: &[AnonymizerEntry],
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute("DELETE FROM anonymizer_lists", [])
+            .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO anonymizer_lists (
+                        entry_key, ip_or_cidr, kind, label, source, imported_at_ns
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(entry_key) DO UPDATE SET
+                        kind = excluded.kind,
+                        label = excluded.label,
+                        source = excluded.source,
+                        imported_at_ns = excluded.imported_at_ns",
+                )
+                .map_err(db_err)?;
+            for e in entries {
+                stmt.execute(params![
+                    e.entry_key,
+                    e.ip_or_cidr,
+                    anonymizer_kind_to_str(e.kind),
+                    e.label,
+                    e.source,
+                    e.imported_at_ns,
+                ])
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists imported anonymizer / Tor exit / VPN IP or CIDR entries.
+    pub fn list_anonymizer_entries(&self) -> Result<Vec<AnonymizerEntry>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT entry_key, ip_or_cidr, kind, label, source, imported_at_ns
+                 FROM anonymizer_lists
+                 ORDER BY rowid ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], row_to_anonymizer_entry)
+            .map_err(db_err)?;
+        collect_rows(rows)
+    }
+
+    /// Appends imported file-access / Sysmon Event 11 metadata events.
+    pub fn append_file_access_events(
+        &self,
+        events: &[FileAccessEvent],
+    ) -> Result<(), CoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO file_access_events (
+                        event_id, timestamp_ns, pid, process_name, file_path,
+                        action, size_bytes, sha256, source
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    ON CONFLICT(event_id) DO NOTHING",
+                )
+                .map_err(db_err)?;
+            for ev in events {
+                stmt.execute(params![
+                    ev.event_id,
+                    ev.timestamp_ns,
+                    ev.pid.map(i64::from),
+                    ev.process_name,
+                    ev.file_path,
+                    ev.action,
+                    ev.size_bytes.map(u64_to_i64).transpose()?,
+                    ev.sha256,
+                    ev.source,
+                ])
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Lists imported file-access metadata events ordered newest-first.
+    pub fn list_file_access_events(
+        &self,
+        limit: Option<u32>,
+    ) -> Result<Vec<FileAccessEvent>, CoreError> {
+        let conn = self.lock_conn()?;
+        let row_limit = i64::from(limit.unwrap_or(500).min(10_000));
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT event_id, timestamp_ns, pid, process_name, file_path,
+                        action, size_bytes, sha256, source
+                 FROM file_access_events
+                 ORDER BY timestamp_ns DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![row_limit], row_to_file_access_event)
+            .map_err(db_err)?;
+        collect_rows(rows)
+    }
+
     /// Deletes all captured/imported session telemetry while preserving settings and audit logs.
     pub fn reset_session_data(&self) -> Result<(), CoreError> {
         let mut conn = self.lock_conn()?;
@@ -1836,7 +1988,8 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         tx.execute_batch(
-            "DELETE FROM alerts;
+            "DELETE FROM file_access_events;
+             DELETE FROM alerts;
              DELETE FROM host_baselines;
              DELETE FROM l2_discoveries;
              DELETE FROM device_interfaces;
@@ -2456,6 +2609,36 @@ fn configure_and_migrate(conn: &Connection) -> Result<(), CoreError> {
              CREATE INDEX IF NOT EXISTS idx_alerts_session ON alerts(session_id);
 
              PRAGMA user_version = 4;",
+        )
+        .map_err(db_err)?;
+    }
+
+    if schema_version < 5 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS anonymizer_lists (
+                 entry_key TEXT PRIMARY KEY,
+                 ip_or_cidr TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 label TEXT,
+                 source TEXT NOT NULL,
+                 imported_at_ns INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS file_access_events (
+                 event_id TEXT PRIMARY KEY,
+                 timestamp_ns INTEGER NOT NULL,
+                 pid INTEGER,
+                 process_name TEXT,
+                 file_path TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 size_bytes INTEGER,
+                 sha256 TEXT,
+                 source TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_file_access_pid_ts ON file_access_events(pid, timestamp_ns DESC);
+
+             PRAGMA user_version = 5;",
         )
         .map_err(db_err)?;
     }
@@ -3332,6 +3515,62 @@ fn parse_privacy_mode(s: &str) -> rusqlite::Result<PrivacyMode> {
             format!("unknown privacy_mode: {s}"),
         ))),
     }
+}
+
+fn anonymizer_kind_to_str(kind: AnonymizerKind) -> &'static str {
+    match kind {
+        AnonymizerKind::None => "none",
+        AnonymizerKind::Vpn => "vpn",
+        AnonymizerKind::TorExit => "tor_exit",
+        AnonymizerKind::Proxy => "proxy",
+        AnonymizerKind::Datacenter => "datacenter",
+        AnonymizerKind::CloudStorage => "cloud_storage",
+        AnonymizerKind::Unknown => "unknown",
+    }
+}
+
+fn parse_anonymizer_kind(s: &str) -> rusqlite::Result<AnonymizerKind> {
+    match s {
+        "none" => Ok(AnonymizerKind::None),
+        "vpn" => Ok(AnonymizerKind::Vpn),
+        "tor_exit" => Ok(AnonymizerKind::TorExit),
+        "proxy" => Ok(AnonymizerKind::Proxy),
+        "datacenter" => Ok(AnonymizerKind::Datacenter),
+        "cloud_storage" => Ok(AnonymizerKind::CloudStorage),
+        "unknown" => Ok(AnonymizerKind::Unknown),
+        _ => Err(from_sql_other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown anonymizer kind: {s}"),
+        ))),
+    }
+}
+
+fn row_to_anonymizer_entry(row: &Row<'_>) -> rusqlite::Result<AnonymizerEntry> {
+    let kind_str: String = row.get(2)?;
+    Ok(AnonymizerEntry {
+        entry_key: row.get(0)?,
+        ip_or_cidr: row.get(1)?,
+        kind: parse_anonymizer_kind(&kind_str)?,
+        label: row.get(3)?,
+        source: row.get(4)?,
+        imported_at_ns: row.get(5)?,
+    })
+}
+
+fn row_to_file_access_event(row: &Row<'_>) -> rusqlite::Result<FileAccessEvent> {
+    let pid_i64: Option<i64> = row.get(2)?;
+    let size_i64: Option<i64> = row.get(6)?;
+    Ok(FileAccessEvent {
+        event_id: row.get(0)?,
+        timestamp_ns: row.get(1)?,
+        pid: pid_i64.and_then(|v| u32::try_from(v).ok()),
+        process_name: row.get(3)?,
+        file_path: row.get(4)?,
+        action: row.get(5)?,
+        size_bytes: size_i64.and_then(|v| u64::try_from(v).ok()),
+        sha256: row.get(7)?,
+        source: row.get(8)?,
+    })
 }
 
 fn alert_severity_to_str(sev: AlertSeverity) -> &'static str {
@@ -5000,7 +5239,7 @@ mod tests {
             {
                 let conn = store.lock_conn().unwrap();
                 let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-                assert_eq!(ver, 4);
+                assert!(ver >= 4);
             }
             let rule = store
                 .set_rule_enabled("nx-port-scan", false, 100)
@@ -5079,5 +5318,45 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_v5_migration_persists_anonymizer_lists_and_file_access_events() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        {
+            let conn = store.lock_conn().unwrap();
+            let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 5);
+        }
+
+        let entry = AnonymizerEntry {
+            entry_key: "torexit:198.51.100.77".to_string(),
+            ip_or_cidr: "198.51.100.77".to_string(),
+            kind: AnonymizerKind::TorExit,
+            label: Some("Tor Exit".to_string()),
+            source: "tor_list.txt".to_string(),
+            imported_at_ns: 100,
+        };
+        store.replace_anonymizer_entries(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(store.list_anonymizer_entries().unwrap(), vec![entry.clone()]);
+
+        let fe = FileAccessEvent {
+            event_id: "fe-v5-1".to_string(),
+            timestamp_ns: 500,
+            pid: Some(4242),
+            process_name: Some("curl.exe".to_string()),
+            file_path: r"C:\Temp\export.zip".to_string(),
+            action: "read".to_string(),
+            size_bytes: Some(2048),
+            sha256: Some("abc".to_string()),
+            source: "csv".to_string(),
+        };
+        store.append_file_access_events(std::slice::from_ref(&fe)).unwrap();
+        assert_eq!(store.list_file_access_events(None).unwrap(), vec![fe]);
+
+        // reset_session_data wipes file_access_events while preserving anonymizer_lists.
+        store.reset_session_data().unwrap();
+        assert!(store.list_file_access_events(None).unwrap().is_empty());
+        assert_eq!(store.list_anonymizer_entries().unwrap(), vec![entry]);
     }
 }
