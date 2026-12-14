@@ -4,10 +4,12 @@ import {
   Activity,
   AlertOctagon,
   Boxes,
+  Clock,
   EyeOff,
   FileSearch,
   GitFork,
   Globe,
+  GraduationCap,
   Network,
   Radar,
   Settings,
@@ -16,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { netpathApi } from "./api/tauri";
+import { AcademyView } from "./components/AcademyView";
 import { AlertCenterView } from "./components/AlertCenterView";
 import { ConnectionsView } from "./components/ConnectionsView";
 import { DataLeakAnonView } from "./components/DataLeakAnonView";
@@ -26,6 +29,7 @@ import { InfrastructureExplorerView } from "./components/InfrastructureExplorerV
 import { InventoryView } from "./components/InventoryView";
 import { LiveMonitorView } from "./components/LiveMonitorView";
 import { PacketInspectorView } from "./components/PacketInspectorView";
+import { PacketTimelineView } from "./components/PacketTimelineView";
 import { SettingsAuditView } from "./components/SettingsAuditView";
 import { TopologyDiagramView } from "./components/TopologyDiagramView";
 import { TopStatusRail } from "./components/TopStatusRail";
@@ -76,8 +80,10 @@ type ScreenTab =
   | "infrastructure"
   | "inventory"
   | "topology"
+  | "timeline"
   | "map"
   | "packets"
+  | "academy"
   | "settings";
 
 export function App() {
@@ -803,8 +809,10 @@ export function App() {
     { id: "infrastructure", label: "Infrastructure", icon: Radar },
     { id: "inventory", label: "Inventory", icon: Boxes },
     { id: "topology", label: "Topology Graph", icon: GitFork },
+    { id: "timeline", label: "Timeline", icon: Clock },
     { id: "map", label: "Global Map", icon: Globe },
     { id: "packets", label: "Packet Inspector", icon: FileSearch },
+    { id: "academy", label: "Academy Lab", icon: GraduationCap },
     { id: "settings", label: "Settings & Audit", icon: Settings },
   ];
 
@@ -1011,11 +1019,29 @@ export function App() {
           {activeTab === "topology" && (
             <TopologyDiagramView
               topology={topology}
+              alerts={alerts}
               onlineOptIn={settings?.online_enrichment_opt_in ?? false}
               loading={isRefreshingTopology}
               onRefresh={handleRefreshTopology}
               onTraceIp={(ip) => handleTraceTarget(ip, null, null)}
               onEnrichIpOnline={handleEnrichIpOnline}
+            />
+          )}
+
+          {activeTab === "timeline" && (
+            <PacketTimelineView
+              packets={packets}
+              alerts={alerts}
+              traces={traces}
+              onInspectPacketFlow={(flowId) => {
+                setPacketFilter({ flow_id: flowId, limit: 200, offset: 0 });
+                setActiveTab("packets");
+              }}
+              onJumpToAlerts={() => setActiveTab("alerts")}
+              onJumpToTrace={(traceId) => {
+                setSelectedTraceId(traceId);
+                setActiveTab("infrastructure");
+              }}
             />
           )}
 
@@ -1038,6 +1064,8 @@ export function App() {
               onChangeFilter={setPacketFilter}
             />
           )}
+
+          {activeTab === "academy" && <AcademyView />}
 
           {activeTab === "settings" && (
             <SettingsAuditView

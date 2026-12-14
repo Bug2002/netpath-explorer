@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { GitFork, RefreshCw, ZoomIn, ZoomOut } from "lucide-react";
 import type {
+  AlertRecord,
   Device,
   DeviceType,
   GeoRecord,
@@ -16,6 +17,7 @@ import { formatSpeedBps } from "../utils/format";
 
 interface TopologyDiagramViewProps {
   topology: TopologyGraph | null;
+  alerts?: AlertRecord[];
   onlineOptIn: boolean;
   loading: boolean;
   onRefresh: () => Promise<void>;
@@ -74,12 +76,23 @@ function edgeColor(link: LinkRecord): string {
 
 export function TopologyDiagramView({
   topology,
+  alerts = [],
   onlineOptIn,
   loading,
   onRefresh,
   onTraceIp,
   onEnrichIpOnline,
 }: TopologyDiagramViewProps) {
+  const activeAlertIps = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of alerts) {
+      if (a.status === "open" || a.status === "confirmed") {
+        if (a.src_ip) set.add(a.src_ip);
+        if (a.dst_ip) set.add(a.dst_ip);
+      }
+    }
+    return set;
+  }, [alerts]);
   const [layerFilter, setLayerFilter] = useState<"all" | TopologyLayer>("all");
   const [zoom, setZoom] = useState(1);
   const [inspected, setInspected] = useState<InspectedEntity | null>(null);
@@ -299,6 +312,7 @@ export function TopologyDiagramView({
                 const accent = nodeAccent(dev);
                 const selected =
                   inspected?.kind === "device" && inspected.device.device_id === dev.device_id;
+                const hasActiveAlert = dev.ips.some((ip) => activeAlertIps.has(ip));
                 const label = (dev.name ?? dev.ips[0] ?? dev.device_id).slice(0, 20);
                 const sub = dev.ips[0] ?? dev.device_type.replaceAll("_", " ");
 
@@ -313,6 +327,18 @@ export function TopologyDiagramView({
                     }}
                     className="cursor-pointer"
                   >
+                    {hasActiveAlert && (
+                      <rect
+                        x={-3}
+                        y={-3}
+                        width={142}
+                        height={58}
+                        rx={10}
+                        fill="none"
+                        stroke="#FB7185"
+                        className="netpath-alert-pulse"
+                      />
+                    )}
                     <rect
                       width={136}
                       height={52}

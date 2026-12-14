@@ -36,3 +36,29 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #2f4259;
 }
+
+@keyframes netpath-flow-dash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.netpath-flow-arc {
+  animation: netpath-flow-dash 1.2s linear infinite;
+}
+
+@keyframes netpath-alert-pulse {
+  0%,
+  100% {
+    opacity: 0.9;
+    stroke-width: 2;
+  }
+  50% {
+    opacity: 0.25;
+    stroke-width: 6;
+  }
+}
+
+.netpath-alert-pulse {
+  animation: netpath-alert-pulse 1.8s ease-in-out infinite;
+}

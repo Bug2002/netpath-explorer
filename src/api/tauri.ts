@@ -42,6 +42,8 @@ import type {
   PacketFilter,
   PacketRecord,
   RouteTrace,
+  SimulationRunResult,
+  SimulationScenarioInfo,
   SnmpPollResult,
   SnmpTargetConfig,
   SocketSnapshot,
@@ -349,6 +351,14 @@ export const netpathApi = {
     incidentId: string,
   ): Promise<string> {
     return invoke<string>("export_incident_webhook", { integrationId, incidentId });
+  },
+
+  listSimulationScenarios(): Promise<SimulationScenarioInfo[]> {
+    return invoke<SimulationScenarioInfo[]>("list_simulation_scenarios");
+  },
+
+  runSimulationScenario(scenarioId: string): Promise<SimulationRunResult> {
+    return invoke<SimulationRunResult>("run_simulation_scenario", { scenarioId });
   },
 
   onCaptureStats(handler: (ev: CaptureStatsEvent) => void): Promise<UnlistenFn> {

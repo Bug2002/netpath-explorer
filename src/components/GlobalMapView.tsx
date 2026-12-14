@@ -33,6 +33,7 @@ export function GlobalMapView({
 }: GlobalMapViewProps) {
   const [projectionMode, setProjectionMode] = useState<"globe" | "flat">("globe");
   const [showCables, setShowCables] = useState(true);
+  const [animateFlow, setAnimateFlow] = useState(true);
   const [rotation, setRotation] = useState<[number, number, number]>([-20, -25, 0]);
   const [scaleMul, setScaleMul] = useState(1);
   const [hoveredCable, setHoveredCable] = useState<string | null>(null);
@@ -201,6 +202,16 @@ export function GlobalMapView({
               />
               Estimated Submarine Cables ({cables.length})
             </label>
+
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-[#243447] bg-[#0B1016] px-2.5 py-1.5 text-slate-300">
+              <input
+                type="checkbox"
+                checked={animateFlow}
+                onChange={(e) => setAnimateFlow(e.target.checked)}
+                className="accent-cyan-400"
+              />
+              Animate Flow
+            </label>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -273,14 +284,25 @@ export function GlobalMapView({
 
             {/* Route Trace Arcs */}
             {hopArcs.map((arc) => (
-              <path
-                key={arc.key}
-                d={arc.d}
-                fill="none"
-                stroke={arc.cable ? "#2DD4BF" : "#38BDF8"}
-                strokeWidth={2}
-                strokeOpacity={0.85}
-              />
+              <g key={arc.key}>
+                <path
+                  d={arc.d}
+                  fill="none"
+                  stroke={arc.cable ? "#2DD4BF" : "#38BDF8"}
+                  strokeWidth={2}
+                  strokeOpacity={0.45}
+                />
+                {animateFlow && (
+                  <path
+                    d={arc.d}
+                    fill="none"
+                    stroke={arc.cable ? "#5EEAD4" : "#7DD3FC"}
+                    strokeWidth={2.2}
+                    strokeDasharray="6 6"
+                    className="netpath-flow-arc"
+                  />
+                )}
+              </g>
             ))}
 
             {/* Geolocated Hop Markers */}

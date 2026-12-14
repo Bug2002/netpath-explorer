@@ -842,6 +842,40 @@ export interface IntegrationSyncResult {
   synced_at_ns: number;
 }
 
+export interface SimulationStep {
+  step_number: number;
+  title: string;
+  layer: string;
+  explanation: string;
+  indicator: string;
+}
+
+export interface QuizQuestion {
+  prompt: string;
+  options: string[];
+  correct_index: number;
+  explanation: string;
+}
+
+export interface SimulationScenarioInfo {
+  scenario_id: string;
+  title: string;
+  category: string;
+  difficulty: string;
+  mitre_id: string;
+  summary: string;
+}
+
+export interface SimulationRunResult {
+  scenario: SimulationScenarioInfo;
+  sandbox_only: boolean;
+  steps: SimulationStep[];
+  alerts: AlertRecord[];
+  anon_traces: AnonTraceReport[];
+  leak_incidents: DataLeakIncident[];
+  quiz: QuizQuestion;
+}
+
 export interface GeoRecord {
   ip: string;
   lat: number | null;
