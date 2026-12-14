@@ -16,10 +16,12 @@ use netpath_core::{
     detect_tshark_path, detect_trace_divergence, discover_lan_state, dissect_frame,
     enrich_online_rdap_ripestat, evaluate_arp_conflict, evaluate_detection, evaluate_sysmon_event,
     import_pcap_file, inspect_packet_with_tshark_with_override, is_public_routable,
-    list_local_ips_and_macs, parse_anonymizer_list_file, parse_file_access_log,
-    parse_inventory_file, parse_suricata_eve_file, parse_zeek_log_file, poll_interface_counters,
+    list_local_ips_and_macs, list_simulation_scenarios as core_list_simulation_scenarios,
+    parse_anonymizer_list_file, parse_file_access_log, parse_inventory_file,
+    parse_suricata_eve_file, parse_zeek_log_file, poll_interface_counters,
     poll_snmp_target as core_poll_snmp_target, poll_sockets_and_processes,
-    query_ripe_atlas_for_target, read_packet_bytes, run_dual_outage_check, run_suricata_on_pcap,
+    query_ripe_atlas_for_target, read_packet_bytes, run_dual_outage_check,
+    run_simulation_scenario as core_run_simulation_scenario, run_suricata_on_pcap,
     run_zeek_on_pcap, sanitize_frame_for_disk, send_incident_webhook, server_perform_handshake,
     strip_windows_verbatim_prefix, submarine_cables, sync_readonly_integration, traceroute_target,
     write_frame, zeroize_string, AdapterCaptureConfig, AdapterCaptureStats, AdapterInfo,
@@ -33,10 +35,10 @@ use netpath_core::{
     L2DiscoveryEvent, LanDiscoverySnapshot, LayerField, LeakReportFilter, LinkType,
     OutageCheckResult, OutageHealthStatus, PacketFilter, PacketReadResult, PacketRecord,
     PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord, ProcessTalker, ProtocolLayer,
-    RemoteTalker, RouteTrace, SensorHealth, SnmpPollResult, SnmpTargetConfig, SocketSnapshot,
-    SqliteStore, Stage5Input, SubmarineCable, SysmonEvent, SysmonEventKind, ThroughputBucket,
-    TopologyBuildInput, TopologyGraph, TracerouteConfig, RULE_ARP_MAC_FLIP,
-    RULE_SYSMON_CORRELATION,
+    RemoteTalker, RouteTrace, SensorHealth, SimulationRunResult, SimulationScenarioInfo,
+    SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SqliteStore, Stage5Input, SubmarineCable,
+    SysmonEvent, SysmonEventKind, ThroughputBucket, TopologyBuildInput, TopologyGraph,
+    TracerouteConfig, RULE_ARP_MAC_FLIP, RULE_SYSMON_CORRELATION,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -3004,6 +3006,19 @@ impl AppState {
         })?;
         Ok(msg)
     }
+
+    /// Lists available isolated Stage 7 Academy sandbox scenarios.
+    pub fn list_simulation_scenarios(&self) -> Vec<SimulationScenarioInfo> {
+        core_list_simulation_scenarios()
+    }
+
+    /// Executes an isolated sandbox scenario in memory without writing to live SQLite telemetry tables.
+    pub fn run_simulation_scenario(
+        &self,
+        scenario_id: &str,
+    ) -> Result<SimulationRunResult, CoreError> {
+        core_run_simulation_scenario(scenario_id)
+    }
 }
 
 fn detect_ids_log_format(path: &Path) -> String {
@@ -4823,5 +4838,20 @@ mod tests {
         }
         assert!(audits.iter().any(|a| a.action == "integration_saved"));
         assert!(audits.iter().any(|a| a.action == "integration_sync"));
+    }
+
+    #[test]
+    fn stage7_simulation_runs_without_polluting_live_sqlite_tables() {
+        let tmp = TempDirGuard::new("netpath_tauri_stage7");
+        let state = AppState::new_in_temp_dir(tmp.path()).expect("open state");
+
+        assert_eq!(state.list_simulation_scenarios().len(), 5);
+        let sim = state.run_simulation_scenario("arp_spoof").expect("run sandbox");
+        assert!(sim.sandbox_only);
+        assert!(!sim.alerts.is_empty());
+
+        // Live SQLite database remains strictly untouched.
+        assert!(state.list_alerts(None).unwrap().is_empty());
+        assert!(state.list_sessions().unwrap().is_empty());
     }
 }

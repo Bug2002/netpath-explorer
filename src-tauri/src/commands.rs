@@ -10,7 +10,8 @@ use netpath_core::{
     FlowRecord, GeoRecord, HostBaseline, IdsImportResult, IncidentEventKind, IncidentRecord,
     IncidentStatus, IntegrationConfig, IntegrationSyncResult, InventoryAsset, L2DiscoveryEvent,
     LanDiscoverySnapshot, LeakReportFilter, OutageCheckResult, PacketFilter, PacketRecord,
-    RouteTrace, SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SubmarineCable, TopologyGraph,
+    RouteTrace, SimulationRunResult, SimulationScenarioInfo, SnmpPollResult, SnmpTargetConfig,
+    SocketSnapshot, SubmarineCable, TopologyGraph,
 };
 use tauri::{AppHandle, State};
 
@@ -570,4 +571,20 @@ pub async fn export_incident_webhook(
         .export_incident_webhook(integration_id, incident_id)
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn list_simulation_scenarios(
+    state: State<'_, AppState>,
+) -> Result<Vec<SimulationScenarioInfo>, String> {
+    Ok(state.list_simulation_scenarios())
+}
+
+#[tauri::command]
+pub async fn run_simulation_scenario(
+    state: State<'_, AppState>,
+    scenario_id: String,
+) -> Result<SimulationRunResult, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.run_simulation_scenario(&scenario_id)).await
 }
