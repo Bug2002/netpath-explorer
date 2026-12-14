@@ -82,6 +82,8 @@ pub fn run() {
             commands::export_incident_webhook,
             commands::list_simulation_scenarios,
             commands::run_simulation_scenario,
+            commands::check_storage_health,
+            commands::optimize_database,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build NETPATH EXPLORER Tauri application");

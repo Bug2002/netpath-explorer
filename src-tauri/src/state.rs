@@ -36,8 +36,8 @@ use netpath_core::{
     OutageCheckResult, OutageHealthStatus, PacketFilter, PacketReadResult, PacketRecord,
     PcapngRingWriter, PipeControl, PipeEvent, ProcessRecord, ProcessTalker, ProtocolLayer,
     RemoteTalker, RouteTrace, SensorHealth, SimulationRunResult, SimulationScenarioInfo,
-    SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SqliteStore, Stage5Input, SubmarineCable,
-    SysmonEvent, SysmonEventKind, ThroughputBucket, TopologyBuildInput, TopologyGraph,
+    SnmpPollResult, SnmpTargetConfig, SocketSnapshot, SqliteStore, Stage5Input,
+    StorageHealthReport, SubmarineCable, SysmonEvent, SysmonEventKind, ThroughputBucket, TopologyBuildInput, TopologyGraph,
     TracerouteConfig, RULE_ARP_MAC_FLIP, RULE_SYSMON_CORRELATION,
 };
 use serde::{Deserialize, Serialize};
@@ -3018,6 +3018,29 @@ impl AppState {
         scenario_id: &str,
     ) -> Result<SimulationRunResult, CoreError> {
         core_run_simulation_scenario(scenario_id)
+    }
+
+    /// Reports SQLite schema version, integrity check outcome, file/WAL sizes, and core row counts.
+    pub fn check_storage_health(&self) -> Result<StorageHealthReport, CoreError> {
+        self.inner.store.check_health()
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` and logs the maintenance action to `audit_logs`.
+    pub fn optimize_database(&self) -> Result<StorageHealthReport, CoreError> {
+        let report = self.inner.store.optimize_database()?;
+        self.inner.store.append_audit(&AuditLogEntry {
+            audit_id: Uuid::new_v4().to_string(),
+            timestamp_ns: now_ns(),
+            os_user: self.inner.os_user.clone(),
+            action: "database_optimized".to_string(),
+            details_json: serde_json::json!({
+                "schema_version": report.schema_version,
+                "integrity_ok": report.integrity_ok,
+                "db_size_bytes": report.db_size_bytes,
+                "wal_size_bytes": report.wal_size_bytes,
+            }),
+        })?;
+        Ok(report)
     }
 }
 

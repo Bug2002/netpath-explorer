@@ -11,7 +11,7 @@ use netpath_core::{
     IncidentStatus, IntegrationConfig, IntegrationSyncResult, InventoryAsset, L2DiscoveryEvent,
     LanDiscoverySnapshot, LeakReportFilter, OutageCheckResult, PacketFilter, PacketRecord,
     RouteTrace, SimulationRunResult, SimulationScenarioInfo, SnmpPollResult, SnmpTargetConfig,
-    SocketSnapshot, SubmarineCable, TopologyGraph,
+    SocketSnapshot, StorageHealthReport, SubmarineCable, TopologyGraph,
 };
 use tauri::{AppHandle, State};
 
@@ -587,4 +587,20 @@ pub async fn run_simulation_scenario(
 ) -> Result<SimulationRunResult, String> {
     let st = state.inner().clone();
     run_blocking(move || st.run_simulation_scenario(&scenario_id)).await
+}
+
+#[tauri::command]
+pub async fn check_storage_health(
+    state: State<'_, AppState>,
+) -> Result<StorageHealthReport, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.check_storage_health()).await
+}
+
+#[tauri::command]
+pub async fn optimize_database(
+    state: State<'_, AppState>,
+) -> Result<StorageHealthReport, String> {
+    let st = state.inner().clone();
+    run_blocking(move || st.optimize_database()).await
 }
