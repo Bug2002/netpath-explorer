@@ -1,5 +1,6 @@
 //! Core domain models, packet dissectors, flow correlator, and storage for NETPATH EXPLORER.
 
+pub mod academy;
 pub mod anon_trace;
 pub mod catalogs;
 pub mod correlator;
@@ -21,6 +22,7 @@ pub mod traceroute;
 pub mod tshark;
 pub mod win_telemetry;
 
+pub use academy::*;
 pub use anon_trace::*;
 pub use catalogs::*;
 pub use correlator::*;
