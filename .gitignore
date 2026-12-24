@@ -6,3 +6,9 @@ dist/
 *.db-shm
 captures/
 src-tauri/binaries/*.exe
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+
